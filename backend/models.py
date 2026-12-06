@@ -37,7 +37,11 @@ class User(Base):
     role = Column(Enum(UserRole), nullable=False, default=UserRole.technician)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
-    assigned_jobs = relationship("JobAssignment", back_populates="technician")
+    assigned_jobs = relationship(
+        "JobAssignment",
+        foreign_keys="[JobAssignment.technician_id]",
+        back_populates="technician",
+    )
 
 class Job(Base):
     __tablename__ = "jobs"
