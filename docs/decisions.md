@@ -1,0 +1,32 @@
+# Decisions
+
+## Decision 1
+
+- **Chose:** Deploy both the Next.js frontend and FastAPI backend as separate Render services backed by Neon PostgreSQL.
+- **Rejected:** Deploying the frontend to Vercel or running a single monolithic server.
+- **Why:** Keeping frontend and backend isolated in one Render workspace simplifies environment management and free-tier hosting while keeping database state managed in Neon.
+
+## Decision 2
+
+- **Chose:** Configure `NEXT_PUBLIC_API_URL` in Render's frontend environment and rebuild the bundle whenever the backend URL changes.
+- **Rejected:** Falling back to `http://localhost:8000` in production builds or relying on runtime env updates without a rebuild.
+- **Why:** Next.js inlines `NEXT_PUBLIC_*` variables at build time, so leaving it unset or pointing to `localhost` causes browser requests in production to target `localhost` or hit unmatched routes (`HTTP 404`).
+- **Later reversed:** No—kept build-time `NEXT_PUBLIC_API_URL` configuration and ensured clean URL joining (`${apiUrl}/health`) before redeploying.
+
+## Decision 3
+
+- **Chose:** Restrict cross-origin browser access via an explicit `CORS_ORIGINS` environment variable on FastAPI.
+- **Rejected:** Allowing wildcard origins (`*`) with credentials in production.
+- **Why:** Explicit origin allowlisting protects API endpoints while still allowing the deployed frontend origin to call the backend.
+
+## Decision 4
+
+- **Chose:** Use SQLAlchemy ORM with explicit enum/check constraints and PostgreSQL (`sslmode=require`).
+- **Rejected:** Raw SQL string assembly or an embedded file database like SQLite.
+- **Why:** SQLAlchemy provides clear relational modeling and parameterized queries, while Neon PostgreSQL persists data across ephemeral container restarts.
+
+## Decision 5
+
+- **Chose:** Build server-side validation and incremental commits before UI polish.
+- **Rejected:** Building UI-only checks first or saving all code and docs for a single commit at the end.
+- **Why:** Business rules must be enforced on the server, and incremental commits preserve a clear record of how the system evolved.
