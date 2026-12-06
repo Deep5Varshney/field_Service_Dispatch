@@ -4,7 +4,9 @@ import { useEffect, useState } from "react";
 
 export default function HomePage() {
   const [apiStatus, setApiStatus] = useState<string>("Checking backend...");
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+  const rawApiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+  const cleanMatch = rawApiUrl.match(/https?:\/\/[^\s\]),]+/);
+  const apiUrl = (cleanMatch ? cleanMatch[0] : rawApiUrl).replace(/\/+$/, "");
 
   useEffect(() => {
     fetch(`${apiUrl}/health`)
