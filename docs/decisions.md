@@ -30,3 +30,9 @@
 - **Chose:** Build server-side validation and incremental commits before UI polish.
 - **Rejected:** Building UI-only checks first or saving all code and docs for a single commit at the end.
 - **Why:** Business rules must be enforced on the server, and incremental commits preserve a clear record of how the system evolved.
+
+## Decision 6
+
+- **Chose:** Store both `technician_id` and `assigned_by_id` on `job_assignments` and explicitly set `foreign_keys="[JobAssignment.technician_id]"` on `User.assigned_jobs`.
+- **Rejected:** Omitting who assigned a job, or leaving `User.assigned_jobs` without explicit `foreign_keys` binding.
+- **Why:** Recording both the assigned technician and the actor who made the assignment supports auditability and role checks, while explicitly binding `foreign_keys` resolves SQLAlchemy's `AmbiguousForeignKeysError` when multiple foreign keys on one table target `users.id`.
