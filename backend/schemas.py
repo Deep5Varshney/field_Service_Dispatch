@@ -50,6 +50,30 @@ class AssignedTechOut(BaseModel):
     email: str
 
 
+class PartUsedOut(BaseModel):
+    id: int
+    job_id: int
+    part_name: str
+    quantity: int
+    recorded_by_id: int
+    recorded_by_name: str
+    recorded_at: datetime
+
+
+class PartUsedCreate(BaseModel):
+    part_name: str = Field(..., min_length=1, max_length=150)
+    quantity: int = Field(..., gt=0)
+
+
+class AssignTechnicianRequest(BaseModel):
+    technician_id: int
+
+
+class StatusTransitionRequest(BaseModel):
+    status: JobStatus
+    completion_note: Optional[str] = None
+
+
 class JobOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -68,3 +92,4 @@ class JobOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     assigned_technicians: List[AssignedTechOut] = []
+    parts_used: List[PartUsedOut] = []

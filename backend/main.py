@@ -7,9 +7,25 @@ from sqlalchemy.orm import Session, joinedload
 
 from auth import create_access_token, get_current_user, require_role, verify_password
 from database import Base, SessionLocal, engine, get_db
-from models import Job, JobAssignment, JobEvent, JobStatus, User, UserRole
+from models import Job, JobAssignment, JobEvent, JobStatus, User, UserRole, PartUsed
 from schemas import AssignedTechOut, JobCreate, JobOut, JobUpdate, LoginRequest, LoginResponse, UserOut
 from seed import seed_data
+
+from datetime import datetime, timezone
+from scheduling import find_technician_conflict, job_window
+from schemas import (
+    AssignedTechOut,
+    AssignTechnicianRequest,
+    JobCreate,
+    JobOut,
+    JobUpdate,
+    LoginRequest,
+    LoginResponse,
+    PartUsedCreate,
+    PartUsedOut,
+    StatusTransitionRequest,
+    UserOut,
+)
 
 app = FastAPI(title="Field Service Dispatch API")
 
@@ -34,7 +50,13 @@ def on_startup():
     finally:
         db.close()
 
-
+def is_technician_assigned(db: Session, job_id: int, user_id: int) -> bool:
+    return (
+        db.query(JobAssignment)
+        .filter(JobAssignment.job_id == job_id, JobAssignment.technician_id == user_id)
+        .first()
+        is not None
+    )
 def serialize_job(job: Job) -> JobOut:
     techs = [
         AssignedTechOut(
@@ -44,6 +66,18 @@ def serialize_job(job: Job) -> JobOut:
         )
         for a in job.assignments
         if a.technician is not None
+    ]
+    parts = [
+        PartUsedOut(
+            id=p.id,
+            job_id=p.job_id,
+            part_name=p.part_name,
+            quantity=p.quantity,
+            recorded_by_id=p.recorded_by_id,
+            recorded_by_name=p.recorded_by.name if p.recorded_by else f"User #{p.recorded_by_id}",
+            recorded_at=p.recorded_at,
+        )
+        for p in job.parts_used
     ]
     return JobOut(
         id=job.id,
@@ -61,8 +95,102 @@ def serialize_job(job: Job) -> JobOut:
         created_at=job.created_at,
         updated_at=job.updated_at,
         assigned_technicians=techs,
+        parts_used=parts,
     )
 
+@app.get("/technicians", response_model=List[UserOut])
+def list_technicians(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(UserRole.dispatcher)),
+):
+    techs = db.query(User).filter(User.role == UserRole.technician).order_by(User.name.asc()).all()
+    return [UserOut.model_validate(t) for t in techs]
+
+@app.post("/jobs/{job_id}/assignments", response_model=JobOut)
+def assign_technician(
+    job_id: int,
+    payload: AssignTechnicianRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(UserRole.dispatcher)),
+):
+    job = (
+        db.query(Job)
+        .options(
+            joinedload(Job.assignments).joinedload(JobAssignment.technician),
+            joinedload(Job.parts_used).joinedload(PartUsed.recorded_by),
+        )
+        .filter(Job.id == job_id)
+        .first()
+    )
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+    if job.status == JobStatus.completed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot modify technician assignments on a completed job",
+        )
+
+    tech = db.query(User).filter(User.id == payload.technician_id, User.role == UserRole.technician).first()
+    if not tech:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Technician not found")
+
+    existing = (
+        db.query(JobAssignment)
+        .filter(JobAssignment.job_id == job.id, JobAssignment.technician_id == tech.id)
+        .first()
+    )
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{tech.name} is already assigned to this job",
+        )
+
+    conflict = find_technician_conflict(db, tech.id, job)
+    if conflict:
+        c_start, c_end = job_window(conflict)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Schedule conflict for {tech.name}: overlaps with Job #{conflict.id} "
+                f"({conflict.customer_name}) from {c_start.strftime('%H:%M')} to {c_end.strftime('%H:%M')} "
+                f"on {conflict.scheduled_date}"
+            ),
+        )
+
+    db.add(
+        JobAssignment(
+            job_id=job.id,
+            technician_id=tech.id,
+            assigned_by_id=current_user.id,
+        )
+    )
+
+    old_status = job.status
+    if job.status == JobStatus.unassigned:
+        job.status = JobStatus.assigned
+        db.add(
+            JobEvent(
+                job_id=job.id,
+                actor_id=current_user.id,
+                event_type="status_changed",
+                old_value=old_status.value,
+                new_value=JobStatus.assigned.value,
+                note="Moved to Assigned upon technician assignment",
+            )
+        )
+
+    db.add(
+        JobEvent(
+            job_id=job.id,
+            actor_id=current_user.id,
+            event_type="assigned",
+            new_value=tech.name,
+        )
+    )
+
+    db.commit()
+    db.refresh(job)
+    return serialize_job(job)
 
 @app.get("/health")
 def health_check(db: Session = Depends(get_db)):
@@ -147,7 +275,6 @@ def create_job(
     db.refresh(job)
     return serialize_job(job)
 
-
 @app.patch("/jobs/{job_id}", response_model=JobOut)
 def update_job(
     job_id: int,
@@ -165,6 +292,41 @@ def update_job(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
 
     updates = payload.model_dump(exclude_unset=True)
+
+    # 1. Validate schedule changes against existing technician assignments first
+    new_date = updates.get("scheduled_date", job.scheduled_date)
+    new_start = updates.get("start_time", job.start_time)
+    new_duration = updates.get("estimated_duration_minutes", job.estimated_duration_minutes)
+
+    if (
+        new_date != job.scheduled_date
+        or new_start != job.start_time
+        or new_duration != job.estimated_duration_minutes
+    ):
+        for assignment in job.assignments:
+            conflict = find_technician_conflict(
+                db,
+                assignment.technician_id,
+                job,
+                override_date=new_date,
+                override_start_time=new_start,
+                override_duration_minutes=new_duration,
+            )
+            if conflict:
+                tech_name = (
+                    assignment.technician.name
+                    if assignment.technician
+                    else f"Technician #{assignment.technician_id}"
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Cannot reschedule: {tech_name} would overlap with Job #{conflict.id} "
+                        f"({conflict.customer_name}) on {conflict.scheduled_date}"
+                    ),
+                )
+
+    # 2. Apply updates and log timeline event only after validation succeeds
     changes = []
 
     for field, value in updates.items():
@@ -189,7 +351,6 @@ def update_job(
     db.commit()
     db.refresh(job)
     return serialize_job(job)
-
 
 @app.post("/jobs/{job_id}/archive", response_model=JobOut)
 def archive_job(
@@ -252,4 +413,199 @@ def restore_job(
         db.commit()
         db.refresh(job)
 
+    return serialize_job(job)
+
+@app.delete("/jobs/{job_id}/assignments/{technician_id}", response_model=JobOut)
+def unassign_technician(
+    job_id: int,
+    technician_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(UserRole.dispatcher)),
+):
+    job = (
+        db.query(Job)
+        .options(
+            joinedload(Job.assignments).joinedload(JobAssignment.technician),
+            joinedload(Job.parts_used).joinedload(PartUsed.recorded_by),
+        )
+        .filter(Job.id == job_id)
+        .first()
+    )
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+
+    assignment = (
+        db.query(JobAssignment)
+        .options(joinedload(JobAssignment.technician))
+        .filter(JobAssignment.job_id == job.id, JobAssignment.technician_id == technician_id)
+        .first()
+    )
+    if not assignment:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assignment not found")
+
+    tech_name = assignment.technician.name if assignment.technician else f"Technician #{technician_id}"
+    db.delete(assignment)
+    db.flush()
+
+    remaining_count = db.query(JobAssignment).filter(JobAssignment.job_id == job.id).count()
+    if remaining_count == 0 and job.status == JobStatus.assigned:
+        job.status = JobStatus.unassigned
+        db.add(
+            JobEvent(
+                job_id=job.id,
+                actor_id=current_user.id,
+                event_type="status_changed",
+                old_value=JobStatus.assigned.value,
+                new_value=JobStatus.unassigned.value,
+                note="Reverted to Unassigned because no technicians remain assigned",
+            )
+        )
+
+    db.add(
+        JobEvent(
+            job_id=job.id,
+            actor_id=current_user.id,
+            event_type="unassigned",
+            old_value=tech_name,
+        )
+    )
+
+    db.commit()
+    db.refresh(job)
+    return serialize_job(job)
+
+@app.post("/jobs/{job_id}/parts", response_model=JobOut, status_code=status.HTTP_201_CREATED)
+def add_part_used(
+    job_id: int,
+    payload: PartUsedCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    job = (
+        db.query(Job)
+        .options(
+            joinedload(Job.assignments).joinedload(JobAssignment.technician),
+            joinedload(Job.parts_used).joinedload(PartUsed.recorded_by),
+        )
+        .filter(Job.id == job_id)
+        .first()
+    )
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+
+    if current_user.role == UserRole.technician and not is_technician_assigned(db, job.id, current_user.id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not assigned to this job")
+
+    if job.status == JobStatus.completed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Parts cannot be added after a job is Completed",
+        )
+
+    part = PartUsed(
+        job_id=job.id,
+        part_name=payload.part_name.strip(),
+        quantity=payload.quantity,
+        recorded_by_id=current_user.id,
+    )
+    db.add(part)
+    db.add(
+        JobEvent(
+            job_id=job.id,
+            actor_id=current_user.id,
+            event_type="part_added",
+            new_value=f"{part.quantity}x {part.part_name}",
+            note=f"Recorded by {current_user.name}",
+        )
+    )
+
+    db.commit()
+    db.refresh(job)
+    return serialize_job(job)
+
+
+ALLOWED_TECH_TRANSITIONS = {
+    JobStatus.assigned: JobStatus.en_route,
+    JobStatus.en_route: JobStatus.on_site,
+    JobStatus.on_site: JobStatus.completed,
+}
+
+@app.post("/jobs/{job_id}/status", response_model=JobOut)
+def transition_job_status(
+    job_id: int,
+    payload: StatusTransitionRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    job = (
+        db.query(Job)
+        .options(
+            joinedload(Job.assignments).joinedload(JobAssignment.technician),
+            joinedload(Job.parts_used).joinedload(PartUsed.recorded_by),
+        )
+        .filter(Job.id == job_id)
+        .first()
+    )
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+
+    if current_user.role == UserRole.technician:
+        if not is_technician_assigned(db, job.id, current_user.id):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not assigned to this job")
+        expected_next = ALLOWED_TECH_TRANSITIONS.get(job.status)
+        if expected_next != payload.status:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Invalid transition from '{job.status.value}' to '{payload.status.value}'. "
+                    f"Expected next status: '{expected_next.value if expected_next else 'none'}'."
+                ),
+            )
+    else:
+        # Dispatcher cannot bypass Unassigned -> Assigned without assigning a technician
+        if job.status == JobStatus.unassigned and payload.status == JobStatus.assigned:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Assign at least one technician to move a job from Unassigned to Assigned",
+            )
+        expected_next = ALLOWED_TECH_TRANSITIONS.get(job.status)
+        if expected_next != payload.status:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Invalid transition from '{job.status.value}' to '{payload.status.value}'."
+                ),
+            )
+
+    if payload.status == JobStatus.completed:
+        note_text = (payload.completion_note or "").strip()
+        if not note_text:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A completion note is required to mark a job as Completed",
+            )
+        if len(job.parts_used) < 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="At least one part used must be recorded before completing a job",
+            )
+        job.completion_note = note_text
+        job.completed_at = datetime.now(timezone.utc)
+
+    old_status = job.status
+    job.status = payload.status
+
+    db.add(
+        JobEvent(
+            job_id=job.id,
+            actor_id=current_user.id,
+            event_type="status_changed",
+            old_value=old_status.value,
+            new_value=payload.status.value,
+            note=job.completion_note if payload.status == JobStatus.completed else None,
+        )
+    )
+
+    db.commit()
+    db.refresh(job)
     return serialize_job(job)
