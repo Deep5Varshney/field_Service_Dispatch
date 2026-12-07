@@ -15,8 +15,9 @@ Both the frontend and backend run on Render free tiers with Neon PostgreSQL. Fre
 
 | Role | Email | Password |
 |------|-------|----------|
-| Dispatcher | _Adding in Hour 2–4 seed script_ | |
-| Technician | _Adding in Hour 2–4 seed script_ | |
+| Dispatcher | dispatcher@busy.local | Dispatch123! |
+| Technician (Tech 1) | tech1@busy.local | Tech123! |
+| Technician (Tech 2) | tech2@busy.local | Tech123! |
 
 ## Stack
 
@@ -46,7 +47,7 @@ Mark each honestly. Partial is fine — say what is partial.
 
 ## How much time did you actually spend?
 
-2 hours so far (Hour 0–1 setup/schema and Hour 1–2 skeleton deployment/connectivity).
+4 hours so far (Hour 0–1 setup/schema, Hour 1–2 skeleton deployment/connectivity, and Hour 2–4 auth, role middleware, seed data, and core job CRUD).
 
 ## What would you do next, with another 12 hours?
 
