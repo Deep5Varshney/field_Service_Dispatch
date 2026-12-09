@@ -22,8 +22,8 @@ Deploying the skeleton early catches environment variable, CORS, and hosting iss
 - Hour 4–7 (Overlap Engine, Lifecycle & Parts): Estimated 3h | Actual: 3h
 - Hour 7–9 (Immutable Timeline, Late Logic & Alerts): Estimated 2h | Actual: 2h
 - Hour 9–11 (Search/Filter/Sort/Pagination, Bulk Assign, CSV & Dashboard): Estimated 2h | Actual: 2h
-- Hour 11–12 (Testing, Polish & Docs/Submission): Estimated 1h | Actual: _TBD_
+- Hour 11–12 (Testing, Polish & Docs/Submission): Estimated 1h | Actual: 1h
 
 ## What Was Cut
 
-- No extra non-essential polish or stretch features cut so far; remaining focus in Hour 11–12 is edge-case testing, documentation completion, and live deployment verification.
+- Non-essential polish and stretch features (such as automated test suites, Alembic migration scripts, route optimization, and splitting `page.tsx` into separate sub-components) were deferred beyond the 12-hour budget so all 10 core goals and submission docs could be completed and verified on time.

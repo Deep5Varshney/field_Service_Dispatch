@@ -45,12 +45,16 @@ Mark each honestly. Partial is fine — say what is partial.
 
 ## How much time did you actually spend?
 
-11 hours so far (Hour 0–1 setup/schema, Hour 1–2 skeleton deployment, Hour 2–4 auth/roles/CRUD, Hour 4–7 overlap/lifecycle/parts, Hour 7–9 immutable timeline & alerts, and Hour 9–11 search/filter/sort/pagination, bulk assign, dashboard & CSV export).
+12 hours total (Hour 0–1 setup & schema, Hour 1–2 skeleton deployment, Hour 2–4 auth/roles/CRUD & seeding, Hour 4–7 overlap engine/lifecycle/parts, Hour 7–9 immutable timeline & running-late alerts, Hour 9–11 search/filter/sort/pagination/bulk assign/dashboard/CSV, and Hour 11–12 edge-case testing, documentation & live deployment verification).
 
 ## What would you do next, with another 12 hours?
 
-_Update once the core build is complete._
+- Add automated backend (`pytest` against a test database) and end-to-end UI tests covering auth/RBAC, half-open interval boundary overlaps, lifecycle/completion guards, partial-success bulk assignment, and alert dismissal re-triggers.
+- Standardize timezone handling end-to-end (explicit UTC timestamps + configured business timezone) so overdue calculations and 14-day completion buckets are immune to server vs. client clock differences.
+- Add database migrations (Alembic) and break the large single-page frontend into modular components (`DashboardPanel`, `JobFiltersBar`, `JobCard`, `JobHistoryDrawer`) with cleaner toast/modal feedback.
 
 ## What are you least happy with in this codebase, and why?
 
-_Update as code and edge cases evolve._
+- Most of the frontend UI lives inside a single `page.tsx` file with many `useState` hooks, making state transitions harder to trace and maintain as features were added across hours.
+- Running-late and date-window logic relies on server-local `datetime.now()` / `date.today()` rather than explicit timezone-aware timestamps, which can behave differently across environments or timezones.
+- Schema changes on `alert_dismissals` required manual SQL adjustment on the existing Neon table because `Base.metadata.create_all()` does not alter existing tables, and there is no automated test suite in the repository yet.

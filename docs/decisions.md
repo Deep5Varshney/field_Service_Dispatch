@@ -66,3 +66,9 @@
 - **Chose:** Compute dashboard status counts, running-late counts, date-scoped technician workload, 14-day completion trends (`GET /dashboard`), and daily CSV exports (`GET /jobs/export.csv`) from active non-archived database records.
 - **Rejected:** Hardcoding chart values or computing metrics solely from the currently paginated UI list.
 - **Why:** Querying the backend guarantees dashboard metrics, 14-day completion trends, and exported CSV schedules reflect live database state rather than a single page slice.
+
+## Decision 12
+
+- **Chose:** Enforce role and job-assignment ownership checks on every protected FastAPI route and make `seed_data(db)` idempotent so restarts or redeployments on Render do not duplicate demo accounts or sample data.
+- **Rejected:** Relying on frontend UI hiding alone or running destructive/duplicate seed inserts on startup.
+- **Why:** Server-side enforcement protects API endpoints directly, and idempotent seeding keeps hosted deployments reliable across restarts.
