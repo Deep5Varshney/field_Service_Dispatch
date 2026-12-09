@@ -61,6 +61,7 @@ def is_technician_assigned(db: Session, job_id: int, user_id: int) -> bool:
         is not None
     )
 def serialize_job(job: Job) -> JobOut:
+    sched_end = compute_scheduled_end(job)
     techs = [
         AssignedTechOut(
             id=a.technician.id,
