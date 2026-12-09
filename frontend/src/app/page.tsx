@@ -17,6 +17,14 @@ interface AssignedTech {
   email: string;
 }
 
+interface PartUsed {
+  id: number;
+  part_name: string;
+  quantity: number;
+  recorded_by_name: string;
+  recorded_at: string;
+}
+
 interface Job {
   id: number;
   customer_name: string;
@@ -26,9 +34,11 @@ interface Job {
   scheduled_date: string;
   start_time: string;
   estimated_duration_minutes: number;
-  status: string;
+  status: "Unassigned" | "Assigned" | "En Route" | "On Site" | "Completed";
   is_archived: boolean;
+  completion_note?: string | null;
   assigned_technicians: AssignedTech[];
+  parts_used: PartUsed[];
 }
 
 const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
@@ -51,26 +61,54 @@ export default function HomePage() {
   const [siteAddress, setSiteAddress] = useState("");
   const [description, setDescription] = useState("");
   const [priority, setPriority] = useState<Job["priority"]>("medium");
-  const [scheduledDate, setScheduledDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [scheduledDate, setScheduledDate] = useState("");
   const [startTime, setStartTime] = useState("10:00");
   const [durationMinutes, setDurationMinutes] = useState(60);
 
-  const loadJobs = useCallback(
-    async (authToken: string, showArchived: boolean) => {
-      setError("");
-      const query = showArchived ? "?include_archived=true" : "";
-      const res = await fetch(`${API_BASE}/jobs${query}`, {
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || `Failed to load jobs (${res.status})`);
+  const [technicians, setTechnicians] = useState<User[]>([]);
+  const [selectedTechByJob, setSelectedTechByJob] = useState<Record<number, number>>({});
+  const [partNameByJob, setPartNameByJob] = useState<Record<number, string>>({});
+  const [partQtyByJob, setPartQtyByJob] = useState<Record<number, number>>({});
+  const [completionNoteByJob, setCompletionNoteByJob] = useState<Record<number, string>>({});
+
+  const loadJobs = useCallback(async (authToken: string, showArchived: boolean) => {
+    setError("");
+    const query = showArchived ? "?include_archived=true" : "";
+    const res = await fetch(`${API_BASE}/jobs${query}`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || `Failed to load jobs (${res.status})`);
+    }
+    const data: Job[] = await res.json();
+    setJobs(data);
+  }, []);
+
+  const loadTechnicians = useCallback(async (authToken: string) => {
+    const res = await fetch(`${API_BASE}/technicians`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    if (res.ok) {
+      const list: User[] = await res.json();
+      setTechnicians(list);
+      if (list.length > 0) {
+        setSelectedTechByJob((prev) => {
+          const next = { ...prev };
+          for (const key of Object.keys(next)) {
+            if (!next[Number(key)]) {
+              next[Number(key)] = list[0].id;
+            }
+          }
+          return next;
+        });
       }
-      const data: Job[] = await res.json();
-      setJobs(data);
-    },
-    []
-  );
+    }
+  }, []);
+
+  useEffect(() => {
+    setScheduledDate((prev) => prev || new Date().toISOString().slice(0, 10));
+  }, []);
 
   useEffect(() => {
     const savedToken = window.localStorage.getItem("dispatch_token");
@@ -80,8 +118,95 @@ export default function HomePage() {
       setToken(savedToken);
       setUser(parsedUser);
       loadJobs(savedToken, includeArchived).catch((e) => setError(e.message));
+      if (parsedUser.role === "dispatcher") {
+        loadTechnicians(savedToken).catch(() => {});
+      }
     }
-  }, [includeArchived, loadJobs]);
+  }, [includeArchived, loadJobs, loadTechnicians]);
+
+  async function handleAssign(jobId: number) {
+    setMessage("");
+    setError("");
+    const technicianId = selectedTechByJob[jobId] || technicians[0]?.id;
+    if (!technicianId) return;
+
+    const res = await fetch(`${API_BASE}/jobs/${jobId}/assignments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ technician_id: technicianId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setError(data.detail || "Assignment failed");
+      return;
+    }
+    setMessage(`Assigned technician to Job #${jobId}`);
+    await loadJobs(token, includeArchived);
+  }
+
+  async function handleUnassign(jobId: number, technicianId: number) {
+    setMessage("");
+    setError("");
+    const res = await fetch(`${API_BASE}/jobs/${jobId}/assignments/${technicianId}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setError(data.detail || "Unassignment failed");
+      return;
+    }
+    setMessage(`Removed technician from Job #${jobId}`);
+    await loadJobs(token, includeArchived);
+  }
+
+  async function handleAddPart(jobId: number) {
+    setMessage("");
+    setError("");
+    const name = (partNameByJob[jobId] || "").trim();
+    const qty = Number(partQtyByJob[jobId] || 1);
+    if (!name) {
+      setError("Enter a part name first");
+      return;
+    }
+
+    const res = await fetch(`${API_BASE}/jobs/${jobId}/parts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ part_name: name, quantity: qty }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setError(data.detail || "Could not record part");
+      return;
+    }
+    setPartNameByJob((prev) => ({ ...prev, [jobId]: "" }));
+    setPartQtyByJob((prev) => ({ ...prev, [jobId]: 1 }));
+    setMessage(`Recorded part on Job #${jobId}`);
+    await loadJobs(token, includeArchived);
+  }
+
+  async function handleAdvanceStatus(job: Job, nextStatus: Job["status"]) {
+    setMessage("");
+    setError("");
+    const body: { status: Job["status"]; completion_note?: string } = { status: nextStatus };
+    if (nextStatus === "Completed") {
+      body.completion_note = completionNoteByJob[job.id] || "";
+    }
+
+    const res = await fetch(`${API_BASE}/jobs/${job.id}/status`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setError(data.detail || "Status update rejected");
+      return;
+    }
+    setMessage(`Job #${job.id} moved to ${nextStatus}`);
+    await loadJobs(token, includeArchived);
+  }
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -101,6 +226,9 @@ export default function HomePage() {
       setToken(data.access_token);
       setUser(data.user);
       await loadJobs(data.access_token, includeArchived);
+      if (data.user.role === "dispatcher") {
+        await loadTechnicians(data.access_token);
+      }
     } catch (err: unknown) {
       setAuthError(err instanceof Error ? err.message : "Login failed");
     }
@@ -122,6 +250,7 @@ export default function HomePage() {
     setToken("");
     setUser(null);
     setJobs([]);
+    setTechnicians([]);
     setMessage("");
     setError("");
   }
@@ -406,7 +535,9 @@ export default function HomePage() {
                   <p className="text-sm text-gray-600">{job.site_address}</p>
                 </div>
                 <div className="text-right text-xs text-gray-600">
-                  <div>{job.scheduled_date} at {job.start_time.slice(0, 5)}</div>
+                  <div>
+                    {job.scheduled_date} at {job.start_time.slice(0, 5)}
+                  </div>
                   <div>Est. {job.estimated_duration_minutes} mins</div>
                 </div>
               </div>
@@ -418,6 +549,130 @@ export default function HomePage() {
                   ? job.assigned_technicians.map((t) => t.name).join(", ")
                   : "None"}
               </p>
+
+              <div className="mt-2 text-xs text-gray-700">
+                <strong>Parts used:</strong>{" "}
+                {job.parts_used.length > 0
+                  ? job.parts_used
+                      .map((p) => `${p.quantity}x ${p.part_name} (${p.recorded_by_name})`)
+                      .join(", ")
+                  : "None recorded"}
+              </div>
+              {job.completion_note && (
+                <p className="mt-1 text-xs text-gray-700">
+                  <strong>Completion note:</strong> {job.completion_note}
+                </p>
+              )}
+
+              {job.status !== "Completed" && (
+                <div className="mt-3 flex flex-wrap items-center gap-2 border-t pt-3">
+                  <input
+                    type="text"
+                    placeholder="Part name"
+                    value={partNameByJob[job.id] || ""}
+                    onChange={(e) =>
+                      setPartNameByJob((prev) => ({ ...prev, [job.id]: e.target.value }))
+                    }
+                    className="rounded border px-2 py-1 text-xs"
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    value={partQtyByJob[job.id] || 1}
+                    onChange={(e) =>
+                      setPartQtyByJob((prev) => ({ ...prev, [job.id]: Number(e.target.value) }))
+                    }
+                    className="w-16 rounded border px-2 py-1 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleAddPart(job.id)}
+                    className="rounded border px-2.5 py-1 text-xs font-medium hover:bg-gray-50"
+                  >
+                    + Add Part
+                  </button>
+
+                  {!isDispatcher && job.status === "Assigned" && (
+                    <button
+                      type="button"
+                      onClick={() => handleAdvanceStatus(job, "En Route")}
+                      className="rounded bg-blue-600 px-2.5 py-1 text-xs font-medium text-white"
+                    >
+                      Mark En Route
+                    </button>
+                  )}
+                  {!isDispatcher && job.status === "En Route" && (
+                    <button
+                      type="button"
+                      onClick={() => handleAdvanceStatus(job, "On Site")}
+                      className="rounded bg-amber-600 px-2.5 py-1 text-xs font-medium text-white"
+                    >
+                      Mark On Site
+                    </button>
+                  )}
+                  {!isDispatcher && job.status === "On Site" && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        placeholder="Completion note (required)"
+                        value={completionNoteByJob[job.id] || ""}
+                        onChange={(e) =>
+                          setCompletionNoteByJob((prev) => ({
+                            ...prev,
+                            [job.id]: e.target.value,
+                          }))
+                        }
+                        className="rounded border px-2 py-1 text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleAdvanceStatus(job, "Completed")}
+                        className="rounded bg-green-700 px-2.5 py-1 text-xs font-medium text-white"
+                      >
+                        Complete Job
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {isDispatcher && job.status !== "Completed" && (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <select
+                    value={selectedTechByJob[job.id] || technicians[0]?.id || ""}
+                    onChange={(e) =>
+                      setSelectedTechByJob((prev) => ({
+                        ...prev,
+                        [job.id]: Number(e.target.value),
+                      }))
+                    }
+                    className="rounded border px-2 py-1 text-xs"
+                  >
+                    {technicians.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => handleAssign(job.id)}
+                    className="rounded border px-2.5 py-1 text-xs font-medium hover:bg-gray-50"
+                  >
+                    Assign Tech
+                  </button>
+                  {job.assigned_technicians.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => handleUnassign(job.id, t.id)}
+                      className="rounded border border-red-200 px-2 py-1 text-xs text-red-700 hover:bg-red-50"
+                    >
+                      Unassign {t.name.split(" ")[0]}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {isDispatcher && (
                 <div className="mt-3 flex gap-2">
