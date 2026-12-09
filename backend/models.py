@@ -127,9 +127,13 @@ class AlertDismissal(Base):
     and passes again, the alert automatically reappears.
     """
     __tablename__ = "alert_dismissals"
+    __table_args__ = (
+        UniqueConstraint("job_id", "scheduled_end_snapshot", name="uq_job_alert_window"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     job_id = Column(Integer, ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
+    scheduled_end_snapshot = Column(DateTime, nullable=False)
     dismissed_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     dismissed_for_scheduled_end = Column(DateTime(timezone=True), nullable=False)
     dismissed_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)

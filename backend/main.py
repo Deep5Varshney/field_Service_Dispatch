@@ -7,9 +7,10 @@ from sqlalchemy.orm import Session, joinedload
 
 from auth import create_access_token, get_current_user, require_role, verify_password
 from database import Base, SessionLocal, engine, get_db
-from models import Job, JobAssignment, JobEvent, JobStatus, User, UserRole, PartUsed
+from models import Job, JobAssignment, JobEvent, JobStatus, User, UserRole, PartUsed, AlertDismissal
 from schemas import AssignedTechOut, JobCreate, JobOut, JobUpdate, LoginRequest, LoginResponse, UserOut
 from seed import seed_data
+from alerts import compute_scheduled_end, get_active_dismissal, is_job_running_late
 
 from datetime import datetime, timezone
 from scheduling import find_technician_conflict, job_window
@@ -17,12 +18,14 @@ from schemas import (
     AssignedTechOut,
     AssignTechnicianRequest,
     JobCreate,
+    JobEventOut,
     JobOut,
     JobUpdate,
     LoginRequest,
     LoginResponse,
     PartUsedCreate,
     PartUsedOut,
+    RunningLateAlertOut,
     StatusTransitionRequest,
     UserOut,
 )
@@ -88,6 +91,8 @@ def serialize_job(job: Job) -> JobOut:
         scheduled_date=job.scheduled_date,
         start_time=job.start_time,
         estimated_duration_minutes=job.estimated_duration_minutes,
+        scheduled_end=sched_end,
+        is_running_late=is_job_running_late(job),
         status=job.status,
         is_archived=job.is_archived,
         completion_note=job.completion_note,
@@ -609,3 +614,133 @@ def transition_job_status(
     db.commit()
     db.refresh(job)
     return serialize_job(job)
+
+@app.get("/jobs/{job_id}/events", response_model=List[JobEventOut])
+def get_job_events(
+    job_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    job = db.query(Job).filter(Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+
+    if current_user.role == UserRole.technician and not is_technician_assigned(
+        db, job.id, current_user.id
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not assigned to this job")
+
+    events = (
+        db.query(JobEvent)
+        .options(joinedload(JobEvent.actor))
+        .filter(JobEvent.job_id == job.id)
+        .order_by(JobEvent.created_at.asc(), JobEvent.id.asc())
+        .all()
+    )
+
+    return [
+        JobEventOut(
+            id=ev.id,
+            job_id=ev.job_id,
+            actor_id=ev.actor_id,
+            actor_name=ev.actor.name if ev.actor else "System",
+            event_type=ev.event_type,
+            old_value=ev.old_value,
+            new_value=ev.new_value,
+            note=ev.note,
+            created_at=ev.created_at,
+        )
+        for ev in events
+    ]
+
+@app.get("/alerts/late", response_model=List[RunningLateAlertOut])
+def list_running_late_alerts(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    query = (
+        db.query(Job)
+        .options(joinedload(Job.assignments).joinedload(JobAssignment.technician))
+        .filter(Job.is_archived.is_(False), Job.status != JobStatus.completed)
+    )
+
+    if current_user.role == UserRole.technician:
+        query = query.join(JobAssignment, JobAssignment.job_id == Job.id).filter(
+            JobAssignment.technician_id == current_user.id
+        )
+
+    now = datetime.now()
+    alerts: List[RunningLateAlertOut] = []
+
+    for job in query.all():
+        if not is_job_running_late(job, now=now):
+            continue
+        if get_active_dismissal(db, job) is not None:
+            continue
+
+        sched_end = compute_scheduled_end(job)
+        minutes_overdue = max(1, int((now - sched_end).total_seconds() // 60))
+        techs = [
+            AssignedTechOut(
+                id=a.technician.id,
+                name=a.technician.name,
+                email=a.technician.email,
+            )
+            for a in job.assignments
+            if a.technician is not None
+        ]
+        alerts.append(
+            RunningLateAlertOut(
+                job_id=job.id,
+                customer_name=job.customer_name,
+                site_address=job.site_address,
+                status=job.status,
+                priority=job.priority,
+                scheduled_end=sched_end,
+                minutes_overdue=minutes_overdue,
+                assigned_technicians=techs,
+            )
+        )
+
+    alerts.sort(key=lambda a: a.minutes_overdue, reverse=True)
+    return alerts
+
+
+@app.post("/alerts/late/{job_id}/dismiss", status_code=status.HTTP_200_OK)
+def dismiss_running_late_alert(
+    job_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(UserRole.dispatcher)),
+):
+    job = db.query(Job).filter(Job.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+
+    if not is_job_running_late(job):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Job is not currently running late",
+        )
+
+    sched_end = compute_scheduled_end(job)
+    existing = get_active_dismissal(db, job)
+    if not existing:
+        db.add(
+            AlertDismissal(
+                job_id=job.id,
+                scheduled_end_snapshot=sched_end,
+                dismissed_by_id=current_user.id,
+            )
+        )
+        db.add(
+            JobEvent(
+                job_id=job.id,
+                actor_id=current_user.id,
+                event_type="alert_dismissed",
+                new_value=sched_end.strftime("%Y-%m-%d %H:%M"),
+                note=f"Dismissed running-late alert for deadline {sched_end.strftime('%Y-%m-%d %H:%M')}",
+            )
+        )
+        db.commit()
+
+    return {"status": "dismissed", "job_id": job.id, "scheduled_end": sched_end.isoformat()}

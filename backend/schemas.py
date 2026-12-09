@@ -73,7 +73,6 @@ class StatusTransitionRequest(BaseModel):
     status: JobStatus
     completion_note: Optional[str] = None
 
-
 class JobOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -85,6 +84,8 @@ class JobOut(BaseModel):
     scheduled_date: date
     start_time: time
     estimated_duration_minutes: int
+    scheduled_end: datetime
+    is_running_late: bool
     status: JobStatus
     is_archived: bool
     completion_note: Optional[str] = None
@@ -93,3 +94,25 @@ class JobOut(BaseModel):
     updated_at: datetime
     assigned_technicians: List[AssignedTechOut] = []
     parts_used: List[PartUsedOut] = []
+
+class JobEventOut(BaseModel):
+    id: int
+    job_id: int
+    actor_id: Optional[int] = None
+    actor_name: str
+    event_type: str
+    old_value: Optional[str] = None
+    new_value: Optional[str] = None
+    note: Optional[str] = None
+    created_at: datetime
+
+class RunningLateAlertOut(BaseModel):
+    job_id: int
+    customer_name: str
+    site_address: str
+    status: JobStatus
+    priority: JobPriority
+    scheduled_end: datetime
+    minutes_overdue: int
+    assigned_technicians: List[AssignedTechOut] = []
+
