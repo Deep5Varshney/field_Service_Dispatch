@@ -41,6 +41,28 @@ interface Job {
   parts_used: PartUsed[];
 }
 
+interface JobEvent {
+  id: number;
+  job_id: number;
+  actor_name: string;
+  event_type: string;
+  old_value?: string | null;
+  new_value?: string | null;
+  note?: string | null;
+  created_at: string;
+}
+
+interface LateAlert {
+  job_id: number;
+  customer_name: string;
+  site_address: string;
+  status: string;
+  priority: string;
+  scheduled_end: string;
+  minutes_overdue: number;
+  assigned_technicians: AssignedTech[];
+}
+
 const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
 
 export default function HomePage() {
@@ -70,6 +92,10 @@ export default function HomePage() {
   const [partNameByJob, setPartNameByJob] = useState<Record<number, string>>({});
   const [partQtyByJob, setPartQtyByJob] = useState<Record<number, number>>({});
   const [completionNoteByJob, setCompletionNoteByJob] = useState<Record<number, string>>({});
+
+  const [lateAlerts, setLateAlerts] = useState<LateAlert[]>([]);
+  const [eventsByJob, setEventsByJob] = useState<Record<number, JobEvent[]>>({});
+  const [openHistoryJobId, setOpenHistoryJobId] = useState<number | null>(null);
 
   const loadJobs = useCallback(async (authToken: string, showArchived: boolean) => {
     setError("");
@@ -106,6 +132,16 @@ export default function HomePage() {
     }
   }, []);
 
+  const loadLateAlerts = useCallback(async (authToken: string) => {
+    const res = await fetch(`${API_BASE}/alerts/late`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    if (res.ok) {
+      const data: LateAlert[] = await res.json();
+      setLateAlerts(data);
+    }
+  }, []);
+
   useEffect(() => {
     setScheduledDate((prev) => prev || new Date().toISOString().slice(0, 10));
   }, []);
@@ -118,11 +154,12 @@ export default function HomePage() {
       setToken(savedToken);
       setUser(parsedUser);
       loadJobs(savedToken, includeArchived).catch((e) => setError(e.message));
+      loadLateAlerts(savedToken).catch(() => {});
       if (parsedUser.role === "dispatcher") {
         loadTechnicians(savedToken).catch(() => {});
       }
     }
-  }, [includeArchived, loadJobs, loadTechnicians]);
+  }, [includeArchived, loadJobs, loadLateAlerts, loadTechnicians]);
 
   async function handleAssign(jobId: number) {
     setMessage("");
@@ -142,6 +179,7 @@ export default function HomePage() {
     }
     setMessage(`Assigned technician to Job #${jobId}`);
     await loadJobs(token, includeArchived);
+    await loadLateAlerts(token);
   }
 
   async function handleUnassign(jobId: number, technicianId: number) {
@@ -158,6 +196,7 @@ export default function HomePage() {
     }
     setMessage(`Removed technician from Job #${jobId}`);
     await loadJobs(token, includeArchived);
+    await loadLateAlerts(token);
   }
 
   async function handleAddPart(jobId: number) {
@@ -206,6 +245,7 @@ export default function HomePage() {
     }
     setMessage(`Job #${job.id} moved to ${nextStatus}`);
     await loadJobs(token, includeArchived);
+    await loadLateAlerts(token);
   }
 
   async function handleLogin(e: React.FormEvent) {
@@ -226,6 +266,7 @@ export default function HomePage() {
       setToken(data.access_token);
       setUser(data.user);
       await loadJobs(data.access_token, includeArchived);
+      await loadLateAlerts(data.access_token);
       if (data.user.role === "dispatcher") {
         await loadTechnicians(data.access_token);
       }
@@ -251,6 +292,9 @@ export default function HomePage() {
     setUser(null);
     setJobs([]);
     setTechnicians([]);
+    setLateAlerts([]);
+    setEventsByJob({});
+    setOpenHistoryJobId(null);
     setMessage("");
     setError("");
   }
@@ -313,6 +357,7 @@ export default function HomePage() {
     setMessage(editingJobId ? `Updated job #${editingJobId}` : "Created new job");
     resetForm();
     await loadJobs(token, includeArchived);
+    await loadLateAlerts(token);
   }
 
   async function handleArchiveToggle(job: Job) {
@@ -330,6 +375,45 @@ export default function HomePage() {
     }
     setMessage(`Job #${job.id} ${action}d`);
     await loadJobs(token, includeArchived);
+    await loadLateAlerts(token);
+  }
+
+  async function handleDismissAlert(jobId: number) {
+    setMessage("");
+    setError("");
+    const res = await fetch(`${API_BASE}/alerts/late/${jobId}/dismiss`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setError(data.detail || "Could not dismiss alert");
+      return;
+    }
+    setMessage(`Dismissed late alert for Job #${jobId}`);
+    await loadLateAlerts(token);
+    if (openHistoryJobId === jobId) {
+      await fetchJobEvents(jobId);
+    }
+  }
+
+  async function fetchJobEvents(jobId: number) {
+    const res = await fetch(`${API_BASE}/jobs/${jobId}/events`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok) {
+      const data: JobEvent[] = await res.json();
+      setEventsByJob((prev) => ({ ...prev, [jobId]: data }));
+    }
+  }
+
+  async function handleToggleHistory(jobId: number) {
+    if (openHistoryJobId === jobId) {
+      setOpenHistoryJobId(null);
+      return;
+    }
+    setOpenHistoryJobId(jobId);
+    await fetchJobEvents(jobId);
   }
 
   if (!user || !token) {
@@ -429,6 +513,41 @@ export default function HomePage() {
         <div className="mt-4 rounded border border-red-300 bg-red-50 p-3 text-sm text-red-800">
           {error}
         </div>
+      )}
+
+      {lateAlerts.length > 0 && (
+        <section className="mt-4 rounded border border-red-400 bg-red-50 p-4">
+          <h2 className="text-sm font-bold text-red-900">
+            Running-Late Alerts ({lateAlerts.length})
+          </h2>
+          <ul className="mt-2 space-y-2">
+            {lateAlerts.map((alert) => (
+              <li
+                key={alert.job_id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-red-200 bg-white px-3 py-2 text-xs"
+              >
+                <div>
+                  <span className="font-semibold text-red-700">
+                    Job #{alert.job_id} — {alert.customer_name}
+                  </span>{" "}
+                  <span className="text-gray-600">
+                    ({alert.status} • {alert.minutes_overdue} mins overdue • due{" "}
+                    {alert.scheduled_end.replace("T", " ").slice(0, 16)})
+                  </span>
+                </div>
+                {isDispatcher && (
+                  <button
+                    type="button"
+                    onClick={() => handleDismissAlert(alert.job_id)}
+                    className="rounded border border-red-300 px-2.5 py-1 font-medium text-red-700 hover:bg-red-50"
+                  >
+                    Dismiss Alert
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
 
       {isDispatcher && (
@@ -674,22 +793,56 @@ export default function HomePage() {
                 </div>
               )}
 
-              {isDispatcher && (
-                <div className="mt-3 flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => startEdit(job)}
-                    className="rounded border px-3 py-1 text-xs font-medium hover:bg-gray-50"
-                  >
-                    Edit Details
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleArchiveToggle(job)}
-                    className="rounded border px-3 py-1 text-xs font-medium hover:bg-gray-50"
-                  >
-                    {job.is_archived ? "Restore Job" : "Archive Job"}
-                  </button>
+              <div className="mt-3 flex flex-wrap gap-2">
+                {isDispatcher && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => startEdit(job)}
+                      className="rounded border px-3 py-1 text-xs font-medium hover:bg-gray-50"
+                    >
+                      Edit Details
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleArchiveToggle(job)}
+                      className="rounded border px-3 py-1 text-xs font-medium hover:bg-gray-50"
+                    >
+                      {job.is_archived ? "Restore Job" : "Archive Job"}
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleToggleHistory(job.id)}
+                  className="rounded border px-3 py-1 text-xs font-medium hover:bg-gray-50"
+                >
+                  {openHistoryJobId === job.id ? "Hide History" : "View History"}
+                </button>
+              </div>
+
+              {openHistoryJobId === job.id && (
+                <div className="mt-3 rounded border bg-gray-50 p-3 text-xs">
+                  <div className="font-semibold text-gray-700">
+                    Audit Timeline (Append-Only • Cannot Be Edited or Deleted)
+                  </div>
+                  <ul className="mt-2 space-y-1.5">
+                    {(eventsByJob[job.id] || []).map((ev) => (
+                      <li key={ev.id} className="border-l-2 border-gray-400 pl-2">
+                        <div className="font-medium text-gray-800">
+                          [{new Date(ev.created_at).toLocaleString()}] {ev.event_type} — by{" "}
+                          {ev.actor_name}
+                        </div>
+                        {(ev.old_value || ev.new_value) && (
+                          <div className="text-gray-600">
+                            {ev.old_value ? `${ev.old_value} -> ` : ""}
+                            {ev.new_value || ""}
+                          </div>
+                        )}
+                        {ev.note && <div className="text-gray-500">{ev.note}</div>}
+                      </li>
+                    ))}
+                  </ul>
                 </div>
               )}
             </div>
