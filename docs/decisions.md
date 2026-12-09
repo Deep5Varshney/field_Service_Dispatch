@@ -48,3 +48,21 @@
 - **Chose:** Enforce strict step-by-step lifecycle transitions (`Unassigned` via assignment → `Assigned` → `En Route` → `On Site` → `Completed`) and require both a non-empty `completion_note` and `parts_used >= 1` before transitioning to `Completed`, while locking `parts_used` additions once `Completed`.
 - **Rejected:** Allowing arbitrary status jumps or letting users mark jobs completed without parts or notes.
 - **Why:** Enforcing state machine invariants and completion prerequisites in FastAPI guarantees consistent job records and audit events regardless of client input.
+
+## Decision 9
+
+- **Chose:** Expose `job_events` solely through a read-only chronological endpoint (`GET /jobs/{job_id}/events`) with no `PATCH`, `PUT`, or `DELETE` routes, and scope alert dismissals to `scheduled_end_snapshot` (`(job_id, scheduled_end_snapshot)`).
+- **Rejected:** Allowing event edits/deletes or storing a single boolean `is_dismissed` flag on `jobs` without tying dismissal to the scheduled end window.
+- **Why:** An append-only event log preserves a tamper-evident audit trail, while keying dismissals by `scheduled_end_snapshot` ensures an alert re-triggers automatically if a job's scheduled end changes and passes again without completion.
+
+## Decision 10
+
+- **Chose:** Perform search (`q`), status/priority/technician/date/late filtering, sorting, and pagination on the server (`GET /jobs`) and implement `POST /jobs/bulk-assign` with per-job result reporting (`assigned`, `conflict`, `skipped`, `not_found`).
+- **Rejected:** Client-side-only filtering/pagination or all-or-nothing bulk assignment that rolls back valid assignments when one job conflicts.
+- **Why:** Server-side filtering and pagination keep result counts accurate across the full dataset, while per-job partial success lets dispatchers assign all valid jobs in a batch while seeing exact conflict reasons for the rest.
+
+## Decision 11
+
+- **Chose:** Compute dashboard status counts, running-late counts, date-scoped technician workload, 14-day completion trends (`GET /dashboard`), and daily CSV exports (`GET /jobs/export.csv`) from active non-archived database records.
+- **Rejected:** Hardcoding chart values or computing metrics solely from the currently paginated UI list.
+- **Why:** Querying the backend guarantees dashboard metrics, 14-day completion trends, and exported CSV schedules reflect live database state rather than a single page slice.

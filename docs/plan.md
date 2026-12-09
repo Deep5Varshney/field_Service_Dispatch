@@ -20,10 +20,10 @@ Deploying the skeleton early catches environment variable, CORS, and hosting iss
 - Hour 1–2 (Deploy Skeleton Early): Estimated 1h | Actual: 1h
 - Hour 2–4 (Auth, Roles & Core Job CRUD): Estimated 2h | Actual: 2h
 - Hour 4–7 (Overlap Engine, Lifecycle & Parts): Estimated 3h | Actual: 3h
-- Hour 7–9 (Immutable Timeline, Late Logic & Alerts): Estimated 2h | Actual: _TBD_
-- Hour 9–11 (Search/Filter/Sort/Pagination, Bulk Assign, CSV & Dashboard): Estimated 2h | Actual: _TBD_
+- Hour 7–9 (Immutable Timeline, Late Logic & Alerts): Estimated 2h | Actual: 2h
+- Hour 9–11 (Search/Filter/Sort/Pagination, Bulk Assign, CSV & Dashboard): Estimated 2h | Actual: 2h
 - Hour 11–12 (Testing, Polish & Docs/Submission): Estimated 1h | Actual: _TBD_
 
 ## What Was Cut
 
-- _Update during/after build if any stretch ideas or non-essential polish items are skipped._
+- No extra non-essential polish or stretch features cut so far; remaining focus in Hour 11–12 is edge-case testing, documentation completion, and live deployment verification.
