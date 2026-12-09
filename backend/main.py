@@ -1,32 +1,42 @@
 import os
+import csv
+import math
 from typing import List, Optional
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import text
+from fastapi.responses import StreamingResponse
+from sqlalchemy import text, case, func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from auth import create_access_token, get_current_user, require_role, verify_password
 from database import Base, SessionLocal, engine, get_db
-from models import Job, JobAssignment, JobEvent, JobStatus, User, UserRole, PartUsed, AlertDismissal
+from models import Job, JobAssignment, JobEvent, JobStatus, User, UserRole, PartUsed, AlertDismissal, JobPriority
 from schemas import AssignedTechOut, JobCreate, JobOut, JobUpdate, LoginRequest, LoginResponse, UserOut
 from seed import seed_data
 from alerts import compute_scheduled_end, get_active_dismissal, is_job_running_late
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date, timedelta
 from scheduling import find_technician_conflict, job_window
 from schemas import (
     AssignedTechOut,
     AssignTechnicianRequest,
+    BulkAssignItemResult,
+    BulkAssignRequest,
+    BulkAssignResponse,
+    DailyCompletionPoint,
+    DashboardOut,
     JobCreate,
     JobEventOut,
     JobOut,
     JobUpdate,
     LoginRequest,
     LoginResponse,
+    PaginatedJobsOut,
     PartUsedCreate,
     PartUsedOut,
     RunningLateAlertOut,
     StatusTransitionRequest,
+    TechWorkloadOut,
     UserOut,
 )
 
@@ -223,30 +233,108 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
 def me(current_user: User = Depends(get_current_user)):
     return UserOut.model_validate(current_user)
 
-
-@app.get("/jobs", response_model=List[JobOut])
+@app.get("/jobs", response_model=PaginatedJobsOut)
 def list_jobs(
+    q: Optional[str] = Query(None),
+    status_filter: Optional[JobStatus] = Query(None, alias="status"),
+    priority: Optional[JobPriority] = Query(None),
+    technician_id: Optional[int] = Query(None),
+    scheduled_date: Optional[date] = Query(None),
+    late_only: bool = Query(False),
     include_archived: bool = Query(False),
+    sort_by: str = Query("scheduled_time"),  # scheduled_time | priority | status | created_at
+    sort_dir: str = Query("asc"),            # asc | desc
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     query = db.query(Job).options(
-        joinedload(Job.assignments).joinedload(JobAssignment.technician)
+        joinedload(Job.assignments).joinedload(JobAssignment.technician),
+        joinedload(Job.parts_used).joinedload(PartUsed.recorded_by),
     )
 
     if current_user.role == UserRole.dispatcher:
         if not include_archived:
             query = query.filter(Job.is_archived.is_(False))
+        if technician_id is not None:
+            query = query.filter(
+                Job.assignments.any(JobAssignment.technician_id == technician_id)
+            )
     else:
-        # Technicians only see jobs assigned to them
-        query = query.join(JobAssignment, JobAssignment.job_id == Job.id).filter(
-            JobAssignment.technician_id == current_user.id,
+        query = query.filter(
             Job.is_archived.is_(False),
+            Job.assignments.any(JobAssignment.technician_id == current_user.id),
         )
 
-    jobs = query.order_by(Job.scheduled_date.asc(), Job.start_time.asc(), Job.id.asc()).all()
-    return [serialize_job(j) for j in jobs]
+    if status_filter is not None:
+        query = query.filter(Job.status == status_filter)
 
+    if priority is not None:
+        query = query.filter(Job.priority == priority)
+
+    if scheduled_date is not None:
+        query = query.filter(Job.scheduled_date == scheduled_date)
+
+    if q and q.strip():
+        term = q.strip()
+        like_pattern = f"%{term}%"
+        filters = [
+            Job.customer_name.ilike(like_pattern),
+            Job.site_address.ilike(like_pattern),
+            Job.description.ilike(like_pattern),
+        ]
+        if term.isdigit():
+            filters.append(Job.id == int(term))
+        query = query.filter(or_(*filters))
+
+    priority_rank = case(
+        (Job.priority == JobPriority.urgent, 4),
+        (Job.priority == JobPriority.high, 3),
+        (Job.priority == JobPriority.medium, 2),
+        else_=1,
+    )
+    status_rank = case(
+        (Job.status == JobStatus.unassigned, 1),
+        (Job.status == JobStatus.assigned, 2),
+        (Job.status == JobStatus.en_route, 3),
+        (Job.status == JobStatus.on_site, 4),
+        else_=5,
+    )
+
+    is_desc = sort_dir.lower() == "desc"
+    if sort_by == "priority":
+        order_cols = [priority_rank.desc() if is_desc else priority_rank.asc(), Job.scheduled_date.asc(), Job.start_time.asc()]
+    elif sort_by == "status":
+        order_cols = [status_rank.desc() if is_desc else status_rank.asc(), Job.scheduled_date.asc(), Job.start_time.asc()]
+    elif sort_by == "created_at":
+        order_cols = [Job.created_at.desc() if is_desc else Job.created_at.asc()]
+    else:
+        order_cols = (
+            [Job.scheduled_date.desc(), Job.start_time.desc(), Job.id.desc()]
+            if is_desc
+            else [Job.scheduled_date.asc(), Job.start_time.asc(), Job.id.asc()]
+        )
+
+    all_matching = query.order_by(*order_cols).all()
+
+    if late_only:
+        now = datetime.now()
+        all_matching = [j for j in all_matching if is_job_running_late(j, now=now)]
+
+    total = len(all_matching)
+    total_pages = max(1, math.ceil(total / page_size))
+    safe_page = min(page, total_pages)
+    start_idx = (safe_page - 1) * page_size
+    page_items = all_matching[start_idx : start_idx + page_size]
+
+    return PaginatedJobsOut(
+        items=[serialize_job(j) for j in page_items],
+        total=total,
+        page=safe_page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
 
 @app.post("/jobs", response_model=JobOut, status_code=status.HTTP_201_CREATED)
 def create_job(
@@ -280,6 +368,249 @@ def create_job(
     db.commit()
     db.refresh(job)
     return serialize_job(job)
+
+@app.post("/jobs/bulk-assign", response_model=BulkAssignResponse)
+def bulk_assign_jobs(
+    payload: BulkAssignRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(UserRole.dispatcher)),
+):
+    tech = (
+        db.query(User)
+        .filter(User.id == payload.technician_id, User.role == UserRole.technician)
+        .first()
+    )
+    if not tech:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Technician not found")
+
+    unique_ids = list(dict.fromkeys(payload.job_ids))
+    results: List[BulkAssignItemResult] = []
+    assigned_count = 0
+    failed_count = 0
+
+    for jid in unique_ids:
+        job = db.query(Job).filter(Job.id == jid).first()
+        if not job:
+            failed_count += 1
+            results.append(BulkAssignItemResult(job_id=jid, status="not_found", detail="Job not found"))
+            continue
+
+        if job.is_archived or job.status == JobStatus.completed:
+            failed_count += 1
+            results.append(
+                BulkAssignItemResult(
+                    job_id=jid,
+                    status="skipped",
+                    detail="Cannot assign archived or completed job",
+                )
+            )
+            continue
+
+        already = (
+            db.query(JobAssignment)
+            .filter(JobAssignment.job_id == job.id, JobAssignment.technician_id == tech.id)
+            .first()
+        )
+        if already:
+            failed_count += 1
+            results.append(
+                BulkAssignItemResult(
+                    job_id=jid,
+                    status="skipped",
+                    detail=f"{tech.name} is already assigned",
+                )
+            )
+            continue
+
+        conflict = find_technician_conflict(db, tech.id, job)
+        if conflict:
+            c_start, c_end = job_window(conflict)
+            failed_count += 1
+            results.append(
+                BulkAssignItemResult(
+                    job_id=jid,
+                    status="conflict",
+                    detail=(
+                        f"Overlaps Job #{conflict.id} ({conflict.customer_name}) "
+                        f"{c_start.strftime('%H:%M')}-{c_end.strftime('%H:%M')} on {conflict.scheduled_date}"
+                    ),
+                )
+            )
+            continue
+
+        db.add(
+            JobAssignment(
+                job_id=job.id,
+                technician_id=tech.id,
+                assigned_by_id=current_user.id,
+            )
+        )
+        if job.status == JobStatus.unassigned:
+            job.status = JobStatus.assigned
+            db.add(
+                JobEvent(
+                    job_id=job.id,
+                    actor_id=current_user.id,
+                    event_type="status_changed",
+                    old_value=JobStatus.unassigned.value,
+                    new_value=JobStatus.assigned.value,
+                    note="Bulk assigned technician",
+                )
+            )
+        db.add(
+            JobEvent(
+                job_id=job.id,
+                actor_id=current_user.id,
+                event_type="assigned",
+                new_value=tech.name,
+                note="Bulk assignment",
+            )
+        )
+        db.flush()
+        assigned_count += 1
+        results.append(
+            BulkAssignItemResult(
+                job_id=jid,
+                status="assigned",
+                detail=f"Assigned to {tech.name}",
+            )
+        )
+
+    db.commit()
+    return BulkAssignResponse(
+        technician_id=tech.id,
+        technician_name=tech.name,
+        assigned_count=assigned_count,
+        failed_count=failed_count,
+        results=results,
+    )
+
+
+@app.get("/jobs/export.csv")
+def export_daily_schedule_csv(
+    scheduled_date: date = Query(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(UserRole.dispatcher)),
+):
+    jobs = (
+        db.query(Job)
+        .options(joinedload(Job.assignments).joinedload(JobAssignment.technician))
+        .filter(Job.scheduled_date == scheduled_date, Job.is_archived.is_(False))
+        .order_by(Job.start_time.asc(), Job.id.asc())
+        .all()
+    )
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(
+        [
+            "Job ID",
+            "Scheduled Date",
+            "Start Time",
+            "End Time",
+            "Duration (mins)",
+            "Status",
+            "Priority",
+            "Customer Name",
+            "Site Address",
+            "Assigned Technicians",
+            "Running Late",
+            "Description",
+        ]
+    )
+
+    now = datetime.now()
+    for job in jobs:
+        sched_end = compute_scheduled_end(job)
+        tech_names = "; ".join(
+            a.technician.name for a in job.assignments if a.technician is not None
+        ) or "Unassigned"
+        writer.writerow(
+            [
+                job.id,
+                job.scheduled_date.isoformat(),
+                job.start_time.strftime("%H:%M"),
+                sched_end.strftime("%H:%M"),
+                job.estimated_duration_minutes,
+                job.status.value,
+                job.priority.value,
+                job.customer_name,
+                job.site_address,
+                tech_names,
+                "Yes" if is_job_running_late(job, now=now) else "No",
+                job.description,
+            ]
+        )
+
+    csv_bytes = io.BytesIO(output.getvalue().encode("utf-8"))
+    headers = {
+        "Content-Disposition": f'attachment; filename="schedule-{scheduled_date.isoformat()}.csv"'
+    }
+    return StreamingResponse(csv_bytes, media_type="text/csv", headers=headers)
+
+
+@app.get("/dashboard", response_model=DashboardOut)
+def get_dashboard(
+    target_date: Optional[date] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(UserRole.dispatcher)),
+):
+    day = target_date or date.today()
+    active_jobs = (
+        db.query(Job)
+        .options(joinedload(Job.assignments).joinedload(JobAssignment.technician))
+        .filter(Job.is_archived.is_(False))
+        .all()
+    )
+
+    status_counts = {s.value: 0 for s in JobStatus}
+    running_late_count = 0
+    now = datetime.now()
+
+    for j in active_jobs:
+        status_counts[j.status.value] = status_counts.get(j.status.value, 0) + 1
+        if is_job_running_late(j, now=now):
+            running_late_count += 1
+
+    techs = db.query(User).filter(User.role == UserRole.technician).order_by(User.name.asc()).all()
+    workload_map = {
+        t.id: {"technician_id": t.id, "technician_name": t.name, "job_count": 0, "total_minutes": 0}
+        for t in techs
+    }
+    for j in active_jobs:
+        if j.scheduled_date != day:
+            continue
+        for a in j.assignments:
+            if a.technician_id in workload_map:
+                workload_map[a.technician_id]["job_count"] += 1
+                workload_map[a.technician_id]["total_minutes"] += j.estimated_duration_minutes
+
+    # 14-day completion trend (inclusive of `day` going back 13 days)
+    start_day = day - timedelta(days=13)
+    counts_by_day = {(start_day + timedelta(days=i)).isoformat(): 0 for i in range(14)}
+
+    completed_jobs = (
+        db.query(Job)
+        .filter(Job.status == JobStatus.completed, Job.completed_at.isnot(None))
+        .all()
+    )
+    for cj in completed_jobs:
+        comp_date = cj.completed_at.date().isoformat()
+        if comp_date in counts_by_day:
+            counts_by_day[comp_date] += 1
+
+    completions_14 = [
+        DailyCompletionPoint(date=d_str, completed_count=cnt)
+        for d_str, cnt in counts_by_day.items()
+    ]
+
+    return DashboardOut(
+        target_date=day,
+        status_counts=status_counts,
+        running_late_count=running_late_count,
+        technician_workload=[TechWorkloadOut(**v) for v in workload_map.values()],
+        completions_last_14_days=completions_14,
+    )
 
 @app.patch("/jobs/{job_id}", response_model=JobOut)
 def update_job(

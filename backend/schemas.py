@@ -116,3 +116,48 @@ class RunningLateAlertOut(BaseModel):
     minutes_overdue: int
     assigned_technicians: List[AssignedTechOut] = []
 
+class PaginatedJobsOut(BaseModel):
+    items: List[JobOut]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class BulkAssignRequest(BaseModel):
+    job_ids: List[int] = Field(..., min_length=1)
+    technician_id: int
+
+
+class BulkAssignItemResult(BaseModel):
+    job_id: int
+    status: str  # "assigned" | "conflict" | "skipped" | "not_found"
+    detail: str
+
+
+class BulkAssignResponse(BaseModel):
+    technician_id: int
+    technician_name: str
+    assigned_count: int
+    failed_count: int
+    results: List[BulkAssignItemResult]
+
+
+class TechWorkloadOut(BaseModel):
+    technician_id: int
+    technician_name: str
+    job_count: int
+    total_minutes: int
+
+
+class DailyCompletionPoint(BaseModel):
+    date: str
+    completed_count: int
+
+
+class DashboardOut(BaseModel):
+    target_date: date
+    status_counts: dict[str, int]
+    running_late_count: int
+    technician_workload: List[TechWorkloadOut]
+    completions_last_14_days: List[DailyCompletionPoint]
