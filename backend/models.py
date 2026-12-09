@@ -121,11 +121,6 @@ class JobEvent(Base):
     actor = relationship("User")
 
 class AlertDismissal(Base):
-    """
-    Stores the exact scheduled_end timestamp for which a late alert was dismissed.
-    If the job's scheduled window later changes (new scheduled_end != dismissed_for_scheduled_end)
-    and passes again, the alert automatically reappears.
-    """
     __tablename__ = "alert_dismissals"
     __table_args__ = (
         UniqueConstraint("job_id", "scheduled_end_snapshot", name="uq_job_alert_window"),
@@ -135,8 +130,7 @@ class AlertDismissal(Base):
     job_id = Column(Integer, ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
     scheduled_end_snapshot = Column(DateTime, nullable=False)
     dismissed_by_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    dismissed_for_scheduled_end = Column(DateTime(timezone=True), nullable=False)
     dismissed_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
-    job = relationship("Job", back_populates="alert_dismissals")
+    job = relationship("Job")
     dismissed_by = relationship("User")
