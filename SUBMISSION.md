@@ -1,7 +1,5 @@
 # Submission
 
-Fill this in and commit it. This is the first file we open.
-
 ## Links
 
 - **GitHub repository:** <https://github.com/Deep5Varshney/field_Service_Dispatch>
@@ -47,7 +45,7 @@ Mark each honestly. Partial is fine — say what is partial.
 
 ## How much time did you actually spend?
 
-4 hours so far (Hour 0–1 setup/schema, Hour 1–2 skeleton deployment/connectivity, and Hour 2–4 auth, role middleware, seed data, and core job CRUD).
+7 hours so far (Hour 0–1 setup/schema, Hour 1–2 skeleton deployment, Hour 2–4 auth/roles/CRUD, and Hour 4–7 overlap engine, lifecycle rules, and parts used).
 
 ## What would you do next, with another 12 hours?
 

@@ -36,3 +36,15 @@
 - **Chose:** Store both `technician_id` and `assigned_by_id` on `job_assignments` and explicitly set `foreign_keys="[JobAssignment.technician_id]"` on `User.assigned_jobs`.
 - **Rejected:** Omitting who assigned a job, or leaving `User.assigned_jobs` without explicit `foreign_keys` binding.
 - **Why:** Recording both the assigned technician and the actor who made the assignment supports auditability and role checks, while explicitly binding `foreign_keys` resolves SQLAlchemy's `AmbiguousForeignKeysError` when multiple foreign keys on one table target `users.id`.
+
+## Decision 7
+
+- **Chose:** Model scheduled job windows as half-open intervals `[start_dt, end_dt)` where `end_dt = start_dt + estimated_duration_minutes`, checking overlaps via `start_a < end_b and start_b < end_a` across non-archived jobs on both technician assignment and job rescheduling (`PATCH /jobs/{job_id}`).
+- **Rejected:** Closed intervals (`<=`) that block back-to-back jobs touching at the exact end/start minute, or client-side-only overlap warnings.
+- **Why:** Half-open intervals allow a technician to finish a job at 09:30 and start the next at 09:30 without false conflicts, while validating on the server guarantees neither direct API calls nor reschedules can double-book a technician.
+
+## Decision 8
+
+- **Chose:** Enforce strict step-by-step lifecycle transitions (`Unassigned` via assignment → `Assigned` → `En Route` → `On Site` → `Completed`) and require both a non-empty `completion_note` and `parts_used >= 1` before transitioning to `Completed`, while locking `parts_used` additions once `Completed`.
+- **Rejected:** Allowing arbitrary status jumps or letting users mark jobs completed without parts or notes.
+- **Why:** Enforcing state machine invariants and completion prerequisites in FastAPI guarantees consistent job records and audit events regardless of client input.
