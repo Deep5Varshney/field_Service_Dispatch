@@ -10,6 +10,10 @@ A regional field-service company coordinates incoming customer service requests 
 - **Technicians** view their assigned active jobs, log parts used during service visits, advance job statuses step-by-step through the field lifecycle, and complete jobs once parts and a completion note are recorded.
 - **Auditability & Accountability** are maintained through an append-only event log (`job_events`) and window-aware running-late alerts so operational changes remain traceable and accurate.
 
+## Link
+
+- **Live application:** https://field-service-dispatch-1-wl9s.onrender.com
+
 ## 10 Core Goals
 
 1. **Accounts and roles:** Email/password authentication with JWT tokens and server-side enforcement of `dispatcher` vs. `technician` permissions and job-ownership rules.
