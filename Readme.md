@@ -43,6 +43,12 @@ A regional field-service company coordinates incoming customer service requests 
   - **Database:** PostgreSQL (Neon) with idempotent startup seeding (`seed_data(db)`)
   - **Security & Invariants:** Server-side role/ownership enforcement, parameterized ORM queries, and server-side business rule validation (never relying solely on frontend hiding).
 
+## AI Usage Policy
+
+- AI assistance may be used for brainstorming, scaffolding, debugging, code review, and drafting documentation.
+- All generated code, database queries, business rules, and documentation must be reviewed, understood, tested end-to-end, and honestly documented.
+- Never paste secrets, credentials, or production connection strings into prompts or commit them to version control.
+
 ## GitHub, Hosting, and Submission Requirements
 
 - **Public GitHub Repository:** Commit all application code, documentation (`README.md`, `docs/plan.md`, `docs/decisions.md`, `docs/schema.md`, and any other `docs/*.md`), and `SUBMISSION.md` to the default branch of a public GitHub repository.
