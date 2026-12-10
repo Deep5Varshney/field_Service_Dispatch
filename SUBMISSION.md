@@ -7,7 +7,7 @@
 
 ## Notes for the reviewer
 
-Both the frontend and backend run on Render free tiers with Neon PostgreSQL. Free-tier services can spin down when idle, so the first request after a period of inactivity may take up to a minute to wake up.
+Both the frontend and backend are hosted on Render free tiers with Neon PostgreSQL. Render free-tier web services sleep when idle and can take a minute or more to wake up on the first request after a period of inactivity—please allow a moment for the initial load rather than treating a slow first response as a broken deployment.
 
 ## Demo credentials
 

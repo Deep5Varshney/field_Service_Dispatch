@@ -243,8 +243,8 @@ def list_jobs(
     scheduled_date: Optional[date] = Query(None),
     late_only: bool = Query(False),
     include_archived: bool = Query(False),
-    sort_by: str = Query("scheduled_time"),  # scheduled_time | priority | status | created_at
-    sort_dir: str = Query("asc"),            # asc | desc
+    sort_by: str = Query("scheduled_time"), 
+    sort_dir: str = Query("asc"),            
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -631,7 +631,6 @@ def update_job(
 
     updates = payload.model_dump(exclude_unset=True)
 
-    # 1. Validate schedule changes against existing technician assignments first
     new_date = updates.get("scheduled_date", job.scheduled_date)
     new_start = updates.get("start_time", job.start_time)
     new_duration = updates.get("estimated_duration_minutes", job.estimated_duration_minutes)
@@ -663,8 +662,6 @@ def update_job(
                         f"({conflict.customer_name}) on {conflict.scheduled_date}"
                     ),
                 )
-
-    # 2. Apply updates and log timeline event only after validation succeeds
     changes = []
 
     for field, value in updates.items():
@@ -900,7 +897,6 @@ def transition_job_status(
                 ),
             )
     else:
-        # Dispatcher cannot bypass Unassigned -> Assigned without assigning a technician
         if job.status == JobStatus.unassigned and payload.status == JobStatus.assigned:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

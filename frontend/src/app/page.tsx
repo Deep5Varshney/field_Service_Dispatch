@@ -1,1313 +1,623 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type Role = "dispatcher" | "technician";
-
-interface User {
-  id: number;
-  name: string;
-  email: string;
-  role: Role;
-}
-
-interface AssignedTech {
-  id: number;
-  name: string;
-  email: string;
-}
-
-interface PartUsed {
-  id: number;
-  part_name: string;
-  quantity: number;
-  recorded_by_name: string;
-  recorded_at: string;
-}
-
+type Status = "Unassigned" | "Assigned" | "En Route" | "On Site" | "Completed";
+type Priority = "low" | "medium" | "high" | "urgent";
+interface Tech { id: number; name: string; email: string }
+interface User extends Tech { role: Role }
+interface Part { id: number; part_name: string; quantity: number; recorded_by_name: string; recorded_at: string }
 interface Job {
-  id: number;
-  customer_name: string;
-  site_address: string;
-  description: string;
-  priority: "low" | "medium" | "high" | "urgent";
-  scheduled_date: string;
-  start_time: string;
-  estimated_duration_minutes: number;
-  scheduled_end: string;
-  is_running_late: boolean;
-  status: "Unassigned" | "Assigned" | "En Route" | "On Site" | "Completed";
-  is_archived: boolean;
-  completion_note?: string | null;
-  assigned_technicians: AssignedTech[];
-  parts_used: PartUsed[];
+  id: number; customer_name: string; site_address: string; description: string; priority: Priority;
+  scheduled_date: string; start_time: string; estimated_duration_minutes: number; scheduled_end: string;
+  is_running_late: boolean; status: Status; is_archived: boolean; completion_note?: string | null;
+  assigned_technicians: Tech[]; parts_used: Part[];
 }
-
-interface PaginatedJobs {
-  items: Job[];
-  total: number;
-  page: number;
-  page_size: number;
-  total_pages: number;
+interface JobEvent { id: number; actor_name: string; event_type: string; old_value?: string | null; new_value?: string | null; note?: string | null; created_at: string }
+interface LateAlert { job_id: number; customer_name: string; status: string; scheduled_end: string; minutes_overdue: number }
+interface Dashboard {
+  target_date: string; status_counts: Record<string, number>; running_late_count: number;
+  technician_workload: { technician_id: number; technician_name: string; job_count: number; total_minutes: number }[];
+  completions_last_14_days: { date: string; completed_count: number }[];
 }
-
-interface JobEvent {
-  id: number;
-  job_id: number;
-  actor_name: string;
-  event_type: string;
-  old_value?: string | null;
-  new_value?: string | null;
-  note?: string | null;
-  created_at: string;
-}
-
-interface LateAlert {
-  job_id: number;
-  customer_name: string;
-  site_address: string;
-  status: string;
-  priority: string;
-  scheduled_end: string;
-  minutes_overdue: number;
-  assigned_technicians: AssignedTech[];
-}
-
-interface DashboardData {
-  target_date: string;
-  status_counts: Record<string, number>;
-  running_late_count: number;
-  technician_workload: {
-    technician_id: number;
-    technician_name: string;
-    job_count: number;
-    total_minutes: number;
-  }[];
-  completions_last_14_days: {
-    date: string;
-    completed_count: number;
-  }[];
-}
+interface BulkResult { job_id: number; status: string; detail: string }
+type Api = <T>(path: string, method?: string, body?: unknown) => Promise<T>;
+type Mutate = (job: Job, path: string, method: string, body: unknown, patch: Partial<Job>, done: string) => Promise<boolean>;
 
 const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
+const STATUSES: Status[] = ["Unassigned", "Assigned", "En Route", "On Site", "Completed"];
+const PRIORITIES: Priority[] = ["low", "medium", "high", "urgent"];
+const NEXT: Partial<Record<Status, [Status, string]>> = {
+  Assigned: ["En Route", "Start driving"],
+  "En Route": ["On Site", "Arrived on site"],
+  "On Site": ["Completed", "Complete job"],
+};
+const RAIL: Record<Priority, string> = { low: "border-l-slate-300", medium: "border-l-sky-500", high: "border-l-orange-500", urgent: "border-l-red-600" };
+const NO_FILTERS = { q: "", status: "", priority: "", technician_id: "", scheduled_date: "", late_only: false, include_archived: false, sort_by: "scheduled_time", sort_dir: "asc" };
+
+const input = "w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-600 focus:outline-none focus:ring-2 focus:ring-sky-200";
+const btn = "rounded-lg px-3 py-2 text-sm font-semibold transition-colors active:scale-95 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-600 disabled:cursor-not-allowed disabled:opacity-50";
+const primary = `${btn} bg-[#12263a] text-white hover:bg-[#1d3a57]`;
+const ghost = `${btn} border border-slate-300 bg-white text-slate-700 hover:bg-slate-100`;
+const panel = "rounded-2xl border border-slate-200 bg-white p-4";
+
+// Local date (toISOString() gives the UTC date, which is yesterday early in the morning in India)
+const today = () => new Date().toLocaleDateString("en-CA");
+
+async function request(path: string, token: string, method = "GET", body?: unknown) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method,
+    headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    const detail = typeof data.detail === "string" ? data.detail : data.detail?.[0]?.msg;
+    throw Object.assign(new Error(detail || `Request failed (${res.status})`), { status: res.status });
+  }
+  return res;
+}
+const errorText = (e: unknown) => (e instanceof Error ? e.message : "Something went wrong");
 
 export default function HomePage() {
-  const [token, setToken] = useState<string>("");
-  const [user, setUser] = useState<User | null>(null);
+  const [session, setSession] = useState<{ token: string; user: User } | null>(null);
+  const [ready, setReady] = useState(false);
+
+  useEffect(() => {
+    try {
+      const token = localStorage.getItem("dispatch_token");
+      const user = JSON.parse(localStorage.getItem("dispatch_user") || "null");
+      if (token && user) setSession({ token, user });
+    } catch {}
+    setReady(true);
+  }, []);
+
+  const logout = useCallback(() => {
+    localStorage.removeItem("dispatch_token");
+    localStorage.removeItem("dispatch_user");
+    setSession(null);
+  }, []);
+
+  if (!ready) return null;
+  if (!session) return <Login onLogin={setSession} />;
+  return <Board token={session.token} user={session.user} logout={logout} />;
+}
+
+function Login({ onLogin }: { onLogin: (s: { token: string; user: User }) => void }) {
   const [email, setEmail] = useState("dispatcher@busy.local");
   const [password, setPassword] = useState("Dispatch123!");
-  const [authError, setAuthError] = useState("");
-
-  // Jobs & Pagination state
-  const [jobs, setJobs] = useState<Job[]>([]);
-  const [totalJobs, setTotalJobs] = useState(0);
-  const [page, setPage] = useState(1);
-  const [totalPages, setTotalPages] = useState(1);
-  const pageSize = 6;
-
-  // Search / Filter / Sort state
-  const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState("");
-  const [priorityFilter, setPriorityFilter] = useState("");
-  const [techFilter, setTechFilter] = useState("");
-  const [dateFilter, setDateFilter] = useState("");
-  const [lateOnly, setLateOnly] = useState(false);
-  const [includeArchived, setIncludeArchived] = useState(false);
-  const [sortBy, setSortBy] = useState("scheduled_time");
-  const [sortDir, setSortDir] = useState("asc");
-
-  const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
 
-  // Create / Edit Job form state
-  const [editingJobId, setEditingJobId] = useState<number | null>(null);
-  const [customerName, setCustomerName] = useState("");
-  const [siteAddress, setSiteAddress] = useState("");
-  const [description, setDescription] = useState("");
-  const [priority, setPriority] = useState<Job["priority"]>("medium");
-  const [scheduledDate, setScheduledDate] = useState("");
-  const [startTime, setStartTime] = useState("10:00");
-  const [durationMinutes, setDurationMinutes] = useState(60);
-
-  // Assignments, Parts & Lifecycle state
-  const [technicians, setTechnicians] = useState<User[]>([]);
-  const [selectedTechByJob, setSelectedTechByJob] = useState<Record<number, number>>({});
-  const [partNameByJob, setPartNameByJob] = useState<Record<number, string>>({});
-  const [partQtyByJob, setPartQtyByJob] = useState<Record<number, number>>({});
-  const [completionNoteByJob, setCompletionNoteByJob] = useState<Record<number, string>>({});
-
-  // Bulk Assign state
-  const [selectedJobIds, setSelectedJobIds] = useState<number[]>([]);
-  const [bulkTechId, setBulkTechId] = useState<number | "">("");
-  const [bulkResults, setBulkResults] = useState<{ job_id: number; status: string; detail: string }[]>([]);
-
-  // Alerts, Timeline & Dashboard state
-  const [lateAlerts, setLateAlerts] = useState<LateAlert[]>([]);
-  const [eventsByJob, setEventsByJob] = useState<Record<number, JobEvent[]>>({});
-  const [openHistoryJobId, setOpenHistoryJobId] = useState<number | null>(null);
-  const [dashboardDate, setDashboardDate] = useState("");
-  const [dashboard, setDashboard] = useState<DashboardData | null>(null);
-
-  const loadJobs = useCallback(
-    async (authToken: string, targetPage = page) => {
-      setError("");
-      const params = new URLSearchParams();
-      params.set("page", String(targetPage));
-      params.set("page_size", String(pageSize));
-      params.set("sort_by", sortBy);
-      params.set("sort_dir", sortDir);
-      if (includeArchived) params.set("include_archived", "true");
-      if (searchQuery.trim()) params.set("q", searchQuery.trim());
-      if (statusFilter) params.set("status", statusFilter);
-      if (priorityFilter) params.set("priority", priorityFilter);
-      if (techFilter) params.set("technician_id", techFilter);
-      if (dateFilter) params.set("scheduled_date", dateFilter);
-      if (lateOnly) params.set("late_only", "true");
-
-      const res = await fetch(`${API_BASE}/jobs?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || `Failed to load jobs (${res.status})`);
-      }
-      const data: PaginatedJobs = await res.json();
-      setJobs(data.items);
-      setTotalJobs(data.total);
-      setPage(data.page);
-      setTotalPages(data.total_pages);
-    },
-    [
-      dateFilter,
-      includeArchived,
-      lateOnly,
-      page,
-      priorityFilter,
-      searchQuery,
-      sortBy,
-      sortDir,
-      statusFilter,
-      techFilter,
-    ]
-  );
-
-  const loadTechnicians = useCallback(async (authToken: string) => {
-    const res = await fetch(`${API_BASE}/technicians`, {
-      headers: { Authorization: `Bearer ${authToken}` },
-    });
-    if (res.ok) {
-      const list: User[] = await res.json();
-      setTechnicians(list);
-      if (list.length > 0) {
-        setBulkTechId((prev) => prev || list[0].id);
-      }
-    }
-  }, []);
-
-  const loadLateAlerts = useCallback(async (authToken: string) => {
-    const res = await fetch(`${API_BASE}/alerts/late`, {
-      headers: { Authorization: `Bearer ${authToken}` },
-    });
-    if (res.ok) {
-      const data: LateAlert[] = await res.json();
-      setLateAlerts(data);
-    }
-  }, []);
-
-  const loadDashboard = useCallback(async (authToken: string, targetDay?: string) => {
-    const q = targetDay ? `?target_date=${targetDay}` : "";
-    const res = await fetch(`${API_BASE}/dashboard${q}`, {
-      headers: { Authorization: `Bearer ${authToken}` },
-    });
-    if (res.ok) {
-      const data: DashboardData = await res.json();
-      setDashboard(data);
-    }
-  }, []);
-
-  useEffect(() => {
-    const todayStr = new Date().toISOString().slice(0, 10);
-    setScheduledDate((prev) => prev || todayStr);
-    setDashboardDate((prev) => prev || todayStr);
-  }, []);
-
-  useEffect(() => {
-    const savedToken = window.localStorage.getItem("dispatch_token");
-    const savedUser = window.localStorage.getItem("dispatch_user");
-    if (savedToken && savedUser) {
-      const parsedUser: User = JSON.parse(savedUser);
-      setToken(savedToken);
-      setUser(parsedUser);
-      loadJobs(savedToken, page).catch((e) => setError(e.message));
-      loadLateAlerts(savedToken).catch(() => {});
-      if (parsedUser.role === "dispatcher") {
-        loadTechnicians(savedToken).catch(() => {});
-        loadDashboard(savedToken, dashboardDate || undefined).catch(() => {});
-      }
-    }
-  }, [dashboardDate, loadDashboard, loadJobs, loadLateAlerts, loadTechnicians, page]);
-
-  async function refreshAll(authToken: string, role: Role, targetPage = page) {
-    await loadJobs(authToken, targetPage);
-    await loadLateAlerts(authToken);
-    if (role === "dispatcher") {
-      await loadDashboard(authToken, dashboardDate || undefined);
-    }
-  }
-
-  async function handleAssign(jobId: number) {
-    setMessage("");
-    setError("");
-    const technicianId = selectedTechByJob[jobId] || technicians[0]?.id;
-    if (!technicianId) return;
-
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/assignments`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ technician_id: technicianId }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setError(data.detail || "Assignment failed");
-      return;
-    }
-    setMessage(`Assigned technician to Job #${jobId}`);
-    if (user) await refreshAll(token, user.role);
-  }
-
-  async function handleUnassign(jobId: number, technicianId: number) {
-    setMessage("");
-    setError("");
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/assignments/${technicianId}`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setError(data.detail || "Unassignment failed");
-      return;
-    }
-    setMessage(`Removed technician from Job #${jobId}`);
-    if (user) await refreshAll(token, user.role);
-  }
-
-  async function handleBulkAssign() {
-    setMessage("");
-    setError("");
-    setBulkResults([]);
-    if (selectedJobIds.length === 0) {
-      setError("Select at least one job first");
-      return;
-    }
-    const techId = Number(bulkTechId || technicians[0]?.id);
-    if (!techId) return;
-
-    const res = await fetch(`${API_BASE}/jobs/bulk-assign`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ job_ids: selectedJobIds, technician_id: techId }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setError(data.detail || "Bulk assignment failed");
-      return;
-    }
-    setMessage(
-      `Bulk assign finished for ${data.technician_name}: ${data.assigned_count} assigned, ${data.failed_count} skipped/conflicted.`
-    );
-    setBulkResults(data.results || []);
-    setSelectedJobIds([]);
-    if (user) await refreshAll(token, user.role);
-  }
-
-  async function handleExportCsv() {
-    setError("");
-    const day = dashboardDate || new Date().toISOString().slice(0, 10);
-    const res = await fetch(`${API_BASE}/jobs/export.csv?scheduled_date=${day}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!res.ok) {
-      setError("Failed to export CSV");
-      return;
-    }
-    const blob = await res.blob();
-    const url = window.URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `schedule-${day}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.URL.revokeObjectURL(url);
-  }
-
-  async function handleAddPart(jobId: number) {
-    setMessage("");
-    setError("");
-    const name = (partNameByJob[jobId] || "").trim();
-    const qty = Number(partQtyByJob[jobId] || 1);
-    if (!name) {
-      setError("Enter a part name first");
-      return;
-    }
-
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/parts`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ part_name: name, quantity: qty }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setError(data.detail || "Could not record part");
-      return;
-    }
-    setPartNameByJob((prev) => ({ ...prev, [jobId]: "" }));
-    setPartQtyByJob((prev) => ({ ...prev, [jobId]: 1 }));
-    setMessage(`Recorded part on Job #${jobId}`);
-    await loadJobs(token, page);
-  }
-
-  async function handleAdvanceStatus(job: Job, nextStatus: Job["status"]) {
-    setMessage("");
-    setError("");
-    const body: { status: Job["status"]; completion_note?: string } = { status: nextStatus };
-    if (nextStatus === "Completed") {
-      body.completion_note = completionNoteByJob[job.id] || "";
-    }
-
-    const res = await fetch(`${API_BASE}/jobs/${job.id}/status`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify(body),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setError(data.detail || "Status update rejected");
-      return;
-    }
-    setMessage(`Job #${job.id} moved to ${nextStatus}`);
-    if (user) await refreshAll(token, user.role);
-  }
-
-  async function handleLogin(e: React.FormEvent) {
+  async function submit(e: React.FormEvent) {
     e.preventDefault();
-    setAuthError("");
+    setBusy(true);
+    setError("");
     try {
-      const res = await fetch(`${API_BASE}/auth/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || "Login failed");
-      }
-      window.localStorage.setItem("dispatch_token", data.access_token);
-      window.localStorage.setItem("dispatch_user", JSON.stringify(data.user));
-      setToken(data.access_token);
-      setUser(data.user);
-      setPage(1);
-      await loadJobs(data.access_token, 1);
-      await loadLateAlerts(data.access_token);
-      if (data.user.role === "dispatcher") {
-        await loadTechnicians(data.access_token);
-        await loadDashboard(data.access_token, dashboardDate || undefined);
-      }
-    } catch (err: unknown) {
-      setAuthError(err instanceof Error ? err.message : "Login failed");
+      const data = await (await request("/auth/login", "", "POST", { email, password })).json();
+      localStorage.setItem("dispatch_token", data.access_token);
+      localStorage.setItem("dispatch_user", JSON.stringify(data.user));
+      onLogin({ token: data.access_token, user: data.user });
+    } catch (err) {
+      setError(errorText(err));
+      setBusy(false);
     }
   }
-
-  function fillDemo(role: Role) {
-    if (role === "dispatcher") {
-      setEmail("dispatcher@busy.local");
-      setPassword("Dispatch123!");
-    } else {
-      setEmail("tech1@busy.local");
-      setPassword("Tech123!");
-    }
-  }
-
-  function handleLogout() {
-    window.localStorage.removeItem("dispatch_token");
-    window.localStorage.removeItem("dispatch_user");
-    setToken("");
-    setUser(null);
-    setJobs([]);
-    setTechnicians([]);
-    setLateAlerts([]);
-    setDashboard(null);
-    setEventsByJob({});
-    setOpenHistoryJobId(null);
-    setSelectedJobIds([]);
-    setBulkResults([]);
-    setMessage("");
-    setError("");
-  }
-
-  function resetForm() {
-    setEditingJobId(null);
-    setCustomerName("");
-    setSiteAddress("");
-    setDescription("");
-    setPriority("medium");
-    setScheduledDate(new Date().toISOString().slice(0, 10));
-    setStartTime("10:00");
-    setDurationMinutes(60);
-  }
-
-  function startEdit(job: Job) {
-    setEditingJobId(job.id);
-    setCustomerName(job.customer_name);
-    setSiteAddress(job.site_address);
-    setDescription(job.description);
-    setPriority(job.priority);
-    setScheduledDate(job.scheduled_date);
-    setStartTime(job.start_time.slice(0, 5));
-    setDurationMinutes(job.estimated_duration_minutes);
-  }
-
-  async function handleSaveJob(e: React.FormEvent) {
-    e.preventDefault();
-    setMessage("");
-    setError("");
-    const normalizedTime = startTime.length === 5 ? `${startTime}:00` : startTime;
-    const payload = {
-      customer_name: customerName,
-      site_address: siteAddress,
-      description,
-      priority,
-      scheduled_date: scheduledDate,
-      start_time: normalizedTime,
-      estimated_duration_minutes: Number(durationMinutes),
-    };
-
-    const url = editingJobId ? `${API_BASE}/jobs/${editingJobId}` : `${API_BASE}/jobs`;
-    const method = editingJobId ? "PATCH" : "POST";
-
-    const res = await fetch(url, {
-      method,
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(payload),
-    });
-
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setError(data.detail || "Could not save job");
-      return;
-    }
-
-    setMessage(editingJobId ? `Updated job #${editingJobId}` : "Created new job");
-    resetForm();
-    if (user) await refreshAll(token, user.role);
-  }
-
-  async function handleArchiveToggle(job: Job) {
-    setMessage("");
-    setError("");
-    const action = job.is_archived ? "restore" : "archive";
-    const res = await fetch(`${API_BASE}/jobs/${job.id}/${action}`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setError(data.detail || `Failed to ${action} job`);
-      return;
-    }
-    setMessage(`Job #${job.id} ${action}d`);
-    if (user) await refreshAll(token, user.role);
-  }
-
-  async function handleDismissAlert(jobId: number) {
-    setMessage("");
-    setError("");
-    const res = await fetch(`${API_BASE}/alerts/late/${jobId}/dismiss`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setError(data.detail || "Could not dismiss alert");
-      return;
-    }
-    setMessage(`Dismissed late alert for Job #${jobId}`);
-    await loadLateAlerts(token);
-    if (openHistoryJobId === jobId) {
-      await fetchJobEvents(jobId);
-    }
-  }
-
-  async function fetchJobEvents(jobId: number) {
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/events`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (res.ok) {
-      const data: JobEvent[] = await res.json();
-      setEventsByJob((prev) => ({ ...prev, [jobId]: data }));
-    }
-  }
-
-  async function handleToggleHistory(jobId: number) {
-    if (openHistoryJobId === jobId) {
-      setOpenHistoryJobId(null);
-      return;
-    }
-    setOpenHistoryJobId(jobId);
-    await fetchJobEvents(jobId);
-  }
-
-  function toggleJobSelection(jobId: number) {
-    setSelectedJobIds((prev) =>
-      prev.includes(jobId) ? prev.filter((id) => id !== jobId) : [...prev, jobId]
-    );
-  }
-
-  if (!user || !token) {
-    return (
-      <main className="mx-auto max-w-md p-8 font-sans">
-        <h1 className="text-2xl font-bold">Field Service Dispatch</h1>
-        <p className="mt-1 text-sm text-gray-600">Sign in to manage or view dispatch jobs.</p>
-
-        <div className="mt-4 flex gap-2">
-          <button
-            type="button"
-            onClick={() => fillDemo("dispatcher")}
-            className="rounded border px-3 py-1.5 text-xs font-medium hover:bg-gray-50"
-          >
-            Demo Dispatcher
-          </button>
-          <button
-            type="button"
-            onClick={() => fillDemo("technician")}
-            className="rounded border px-3 py-1.5 text-xs font-medium hover:bg-gray-50"
-          >
-            Demo Technician (Tech 1)
-          </button>
-        </div>
-
-        <form onSubmit={handleLogin} className="mt-4 space-y-3 rounded border p-4">
-          <div>
-            <label className="block text-xs font-medium">Email</label>
-            <input
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              required
-              className="mt-1 w-full rounded border px-3 py-2 text-sm"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium">Password</label>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-              className="mt-1 w-full rounded border px-3 py-2 text-sm"
-            />
-          </div>
-          {authError && <p className="text-sm text-red-600">{authError}</p>}
-          <button
-            type="submit"
-            className="w-full rounded bg-black px-4 py-2 text-sm font-medium text-white hover:bg-gray-800"
-          >
-            Sign In
-          </button>
-        </form>
-      </main>
-    );
-  }
-
-  const isDispatcher = user.role === "dispatcher";
-  const maxTrend = dashboard
-    ? Math.max(1, ...dashboard.completions_last_14_days.map((d) => d.completed_count))
-    : 1;
 
   return (
-    <main className="mx-auto max-w-6xl p-6 font-sans">
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b pb-4">
+    <main className="flex min-h-screen items-center justify-center bg-[#12263a] p-4">
+      <form onSubmit={submit} className="w-full max-w-sm space-y-4 rounded-2xl border-t-8 border-[#ffc933] bg-white p-6 text-slate-900">
         <div>
-          <h1 className="text-2xl font-bold">Field Service Dispatch</h1>
-          <p className="text-sm text-gray-600">
-            Signed in as <strong>{user.name}</strong> ({user.role})
-          </p>
+          <h1 className="text-2xl font-extrabold tracking-tight">Field Service Dispatch</h1>
+          <p className="text-sm text-slate-500">Sign in to see today’s jobs.</p>
         </div>
-        <div className="flex flex-wrap items-center gap-3">
-          {isDispatcher && (
-            <>
-              <input
-                type="date"
-                value={dashboardDate}
-                onChange={(e) => setDashboardDate(e.target.value)}
-                className="rounded border px-2 py-1 text-sm"
-                title="Dashboard & Export Date"
-              />
-              <button
-                type="button"
-                onClick={handleExportCsv}
-                className="rounded border px-3 py-1.5 text-sm font-medium hover:bg-gray-50"
-              >
-                Export Day CSV
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="rounded border px-3 py-1.5 text-sm hover:bg-gray-50"
-          >
-            Sign Out
-          </button>
+        <div className="grid grid-cols-2 gap-2">
+          <button type="button" className={ghost} onClick={() => { setEmail("dispatcher@busy.local"); setPassword("Dispatch123!"); }}>Demo dispatcher</button>
+          <button type="button" className={ghost} onClick={() => { setEmail("tech1@busy.local"); setPassword("Tech123!"); }}>Demo technician</button>
+        </div>
+        <label className="block text-sm font-medium">Email
+          <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} className={input} />
+        </label>
+        <label className="block text-sm font-medium">Password
+          <input type="password" required value={password} onChange={(e) => setPassword(e.target.value)} className={input} />
+        </label>
+        {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+        <button disabled={busy} className={`${primary} w-full`}>{busy ? "Signing in…" : "Sign in"}</button>
+      </form>
+    </main>
+  );
+}
+
+function Board({ token, user, logout }: { token: string; user: User; logout: () => void }) {
+  const isDispatcher = user.role === "dispatcher";
+  const [filters, setFilters] = useState(NO_FILTERS);
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [list, setList] = useState({ items: [] as Job[], total: 0, total_pages: 1 });
+  const [loading, setLoading] = useState(true);
+  const [techs, setTechs] = useState<Tech[]>([]);
+  const [alerts, setAlerts] = useState<LateAlert[]>([]);
+  const [dashboard, setDashboard] = useState<Dashboard | null>(null);
+  const [day, setDay] = useState(today);
+  const [toast, setToast] = useState<{ text: string; bad?: boolean } | null>(null);
+  const [pending, setPending] = useState<number[]>([]);
+  const [editing, setEditing] = useState<Job | "new" | null>(null);
+  const [selected, setSelected] = useState<number[]>([]);
+  const [bulkTech, setBulkTech] = useState(0);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkResults, setBulkResults] = useState<BulkResult[]>([]);
+  const [history, setHistory] = useState<{ id: number; events: JobEvent[] | null } | null>(null);
+  const [version, setVersion] = useState(0); // bump to reload data in the background
+  const latest = useRef(0);
+
+  const api = useCallback(async <T,>(path: string, method = "GET", body?: unknown): Promise<T> => {
+    try {
+      return await (await request(path, token, method, body)).json().catch(() => ({}));
+    } catch (e) {
+      if ((e as { status?: number }).status === 401) logout();
+      throw e;
+    }
+  }, [token, logout]);
+
+  const fail = useCallback((e: unknown) => setToast({ text: errorText(e), bad: true }), []);
+  const refresh = useCallback(() => setVersion((v) => v + 1), []);
+
+  // Search waits until typing pauses
+  useEffect(() => {
+    const t = setTimeout(() => {
+      if (search.trim() === filters.q) return;
+      setFilters((f) => ({ ...f, q: search.trim() }));
+      setPage(1);
+    }, 300);
+    return () => clearTimeout(t);
+  }, [search, filters.q]);
+
+  const query = useMemo(() => {
+    const p = new URLSearchParams({ page: String(page), page_size: "6" });
+    Object.entries(filters).forEach(([k, v]) => v && p.set(k, String(v)));
+    return p.toString();
+  }, [filters, page]);
+
+  useEffect(() => { setSelected([]); }, [query]);
+
+  useEffect(() => {
+    const id = ++latest.current;
+    setLoading(true);
+    api<typeof list>(`/jobs?${query}`)
+      .then((d) => {
+        if (id !== latest.current) return; // ignore out-of-date responses
+        setList(d);
+        if (d.total_pages > 0 && page > d.total_pages) setPage(d.total_pages);
+      })
+      .catch((e) => id === latest.current && fail(e))
+      .finally(() => id === latest.current && setLoading(false));
+  }, [api, query, page, version, fail]);
+
+  useEffect(() => {
+    let live = true;
+    api<LateAlert[]>("/alerts/late").then((d) => live && setAlerts(d)).catch(() => {});
+    if (isDispatcher) api<Dashboard>(`/dashboard${day ? `?target_date=${day}` : ""}`).then((d) => live && setDashboard(d)).catch(() => {});
+    return () => { live = false; };
+  }, [api, isDispatcher, day, version]);
+
+  useEffect(() => {
+    if (isDispatcher) api<Tech[]>("/technicians").then(setTechs).catch(fail);
+  }, [api, isDispatcher, fail]);
+
+  const historyId = history?.id;
+  useEffect(() => {
+    if (!historyId) return;
+    api<JobEvent[]>(`/jobs/${historyId}/events`)
+      .then((events) => setHistory((h) => (h?.id === historyId ? { id: historyId, events } : h)))
+      .catch(fail);
+  }, [api, historyId, version, fail]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), toast.bad ? 7000 : 3000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // Optimistic update: change the screen first, then confirm with the server
+  const mutate: Mutate = useCallback(async (job, path, method, body, patch, done) => {
+    const swap = (next: Job) => setList((l) => ({ ...l, items: l.items.map((j) => (j.id === next.id ? next : j)) }));
+    swap({ ...job, ...patch });
+    setPending((p) => [...p, job.id]);
+    try {
+      await api(`/jobs/${job.id}${path}`, method, body);
+      setToast({ text: done });
+      return true;
+    } catch (e) {
+      swap(job);
+      fail(e);
+      return false;
+    } finally {
+      setPending((p) => p.filter((id) => id !== job.id));
+      refresh();
+    }
+  }, [api, fail, refresh]);
+
+  const toggleSelect = useCallback((id: number) => setSelected((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id])), []);
+  const toggleHistory = useCallback((id: number) => setHistory((h) => (h?.id === id ? null : { id, events: null })), []);
+
+  function update(patch: Partial<typeof NO_FILTERS>) {
+    setFilters((f) => ({ ...f, ...patch }));
+    setPage(1);
+  }
+
+  async function bulkAssign() {
+    setBulkBusy(true);
+    setBulkResults([]);
+    try {
+      const d = await api<{ technician_name: string; assigned_count: number; failed_count: number; results?: BulkResult[] }>(
+        "/jobs/bulk-assign", "POST", { job_ids: selected, technician_id: bulkTech || techs[0]?.id });
+      setToast({ text: `${d.technician_name}: ${d.assigned_count} assigned, ${d.failed_count} skipped` });
+      setBulkResults(d.results || []);
+      setSelected([]);
+      refresh();
+    } catch (e) { fail(e); }
+    setBulkBusy(false);
+  }
+
+  async function dismiss(id: number) {
+    const before = alerts;
+    setAlerts((a) => a.filter((x) => x.job_id !== id));
+    try { await api(`/alerts/late/${id}/dismiss`, "POST"); refresh(); }
+    catch (e) { setAlerts(before); fail(e); }
+  }
+
+  async function exportCsv() {
+    const date = day || today();
+    try {
+      const blob = await (await request(`/jobs/export.csv?scheduled_date=${date}`, token)).blob();
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = `schedule-${date}.csv`;
+      link.click();
+      URL.revokeObjectURL(link.href);
+    } catch (e) { fail(e); }
+  }
+
+  const maxDone = Math.max(1, ...(dashboard?.completions_last_14_days.map((d) => d.completed_count) ?? []));
+  const select = (key: keyof typeof NO_FILTERS, label: string, options: [string, string][]) => (
+    <select aria-label={label} className={input} value={String(filters[key])} onChange={(e) => update({ [key]: e.target.value })}>
+      {options.map(([v, t]) => <option key={v} value={v}>{t}</option>)}
+    </select>
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-100 text-slate-900">
+      <header className="border-b-4 border-[#ffc933] bg-[#12263a] text-white">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 p-4">
+          <div>
+            <h1 className="text-xl font-extrabold tracking-tight">Field Service Dispatch</h1>
+            <p className="text-sm text-slate-300">{user.name}, {user.role}</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {isDispatcher && (
+              <>
+                <input type="date" aria-label="Dashboard and export date" value={day} onChange={(e) => setDay(e.target.value)} className={`${input} !w-auto`} />
+                <button className={ghost} onClick={exportCsv}>Export CSV</button>
+                <button className={`${btn} bg-[#ffc933] text-[#12263a] hover:bg-[#ffd761]`} onClick={() => setEditing("new")}>New job</button>
+              </>
+            )}
+            <button className={ghost} onClick={logout}>Sign out</button>
+          </div>
         </div>
       </header>
 
-      {message && (
-        <div className="mt-4 rounded border border-green-300 bg-green-50 p-3 text-sm text-green-800">
-          {message}
-        </div>
-      )}
-      {error && (
-        <div className="mt-4 rounded border border-red-300 bg-red-50 p-3 text-sm text-red-800">
-          {error}
-        </div>
-      )}
-
-      {lateAlerts.length > 0 && (
-        <section className="mt-4 rounded border border-red-400 bg-red-50 p-4">
-          <h2 className="text-sm font-bold text-red-900">
-            Running-Late Alerts ({lateAlerts.length})
-          </h2>
-          <ul className="mt-2 space-y-2">
-            {lateAlerts.map((alert) => (
-              <li
-                key={alert.job_id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded border border-red-200 bg-white px-3 py-2 text-xs"
-              >
-                <div>
-                  <span className="font-semibold text-red-700">
-                    Job #{alert.job_id} — {alert.customer_name}
-                  </span>{" "}
-                  <span className="text-gray-600">
-                    ({alert.status} • {alert.minutes_overdue} mins overdue • due{" "}
-                    {alert.scheduled_end.replace("T", " ").slice(0, 16)})
-                  </span>
-                </div>
-                {isDispatcher && (
-                  <button
-                    type="button"
-                    onClick={() => handleDismissAlert(alert.job_id)}
-                    className="rounded border border-red-300 px-2.5 py-1 font-medium text-red-700 hover:bg-red-50"
-                  >
-                    Dismiss Alert
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      {isDispatcher && dashboard && (
-        <section className="mt-6 rounded border p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-lg font-semibold">Operations Dashboard ({dashboard.target_date})</h2>
-          </div>
-
-          <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-6">
-            {["Unassigned", "Assigned", "En Route", "On Site", "Completed"].map((st) => (
-              <div key={st} className="rounded border bg-gray-50 p-3">
-                <div className="text-xs text-gray-500">{st}</div>
-                <div className="mt-1 text-xl font-bold">{dashboard.status_counts[st] ?? 0}</div>
-              </div>
-            ))}
-            <div className="rounded border border-red-200 bg-red-50 p-3">
-              <div className="text-xs text-red-700">Running Late</div>
-              <div className="mt-1 text-xl font-bold text-red-800">
-                {dashboard.running_late_count}
-              </div>
-            </div>
-          </div>
-
-          <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="rounded border p-3">
-              <h3 className="text-xs font-semibold uppercase text-gray-600">
-                Technician Workload ({dashboard.target_date})
-              </h3>
-              <ul className="mt-2 space-y-1.5 text-xs">
-                {dashboard.technician_workload.map((tw) => (
-                  <li key={tw.technician_id} className="flex justify-between border-b pb-1">
-                    <span className="font-medium">{tw.technician_name}</span>
-                    <span>
-                      {tw.job_count} job(s) • {tw.total_minutes} mins
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-
-            <div className="rounded border p-3">
-              <h3 className="text-xs font-semibold uppercase text-gray-600">
-                Completed Jobs (Last 14 Days)
-              </h3>
-              <div className="mt-3 flex h-24 items-end gap-1.5">
-                {dashboard.completions_last_14_days.map((pt) => {
-                  const pct = Math.round((pt.completed_count / maxTrend) * 100);
-                  return (
-                    <div
-                      key={pt.date}
-                      className="flex flex-1 flex-col items-center"
-                      title={`${pt.date}: ${pt.completed_count} completed`}
-                    >
-                      <span className="mb-1 text-[10px] text-gray-600">{pt.completed_count}</span>
-                      <div
-                        className="w-full rounded-t bg-black"
-                        style={{ height: `${Math.max(6, pct)}%` }}
-                      />
-                      <span className="mt-1 text-[9px] text-gray-500">{pt.date.slice(5)}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {isDispatcher && (
-        <section className="mt-6 rounded border p-4">
-          <h2 className="text-lg font-semibold">
-            {editingJobId ? `Edit Job #${editingJobId}` : "Create New Job"}
-          </h2>
-          <form onSubmit={handleSaveJob} className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <input
-              type="text"
-              placeholder="Customer Name"
-              value={customerName}
-              onChange={(e) => setCustomerName(e.target.value)}
-              required
-              className="rounded border px-3 py-2 text-sm"
-            />
-            <input
-              type="text"
-              placeholder="Site Address"
-              value={siteAddress}
-              onChange={(e) => setSiteAddress(e.target.value)}
-              required
-              className="rounded border px-3 py-2 text-sm"
-            />
-            <select
-              value={priority}
-              onChange={(e) => setPriority(e.target.value as Job["priority"])}
-              className="rounded border px-3 py-2 text-sm"
-            >
-              <option value="low">Low Priority</option>
-              <option value="medium">Medium Priority</option>
-              <option value="high">High Priority</option>
-              <option value="urgent">Urgent Priority</option>
-            </select>
-            <div className="grid grid-cols-3 gap-2">
-              <input
-                type="date"
-                value={scheduledDate}
-                onChange={(e) => setScheduledDate(e.target.value)}
-                required
-                className="rounded border px-2 py-2 text-sm"
-              />
-              <input
-                type="time"
-                value={startTime}
-                onChange={(e) => setStartTime(e.target.value)}
-                required
-                className="rounded border px-2 py-2 text-sm"
-              />
-              <input
-                type="number"
-                min={15}
-                step={15}
-                value={durationMinutes}
-                onChange={(e) => setDurationMinutes(Number(e.target.value))}
-                required
-                className="rounded border px-2 py-2 text-sm"
-                title="Estimated duration (minutes)"
-              />
-            </div>
-            <textarea
-              placeholder="Work description"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              required
-              rows={2}
-              className="rounded border px-3 py-2 text-sm sm:col-span-2"
-            />
-            <div className="flex gap-2 sm:col-span-2">
-              <button
-                type="submit"
-                className="rounded bg-black px-4 py-2 text-sm font-medium text-white hover:bg-gray-800"
-              >
-                {editingJobId ? "Save Changes" : "Create Job"}
-              </button>
-              {editingJobId && (
-                <button
-                  type="button"
-                  onClick={resetForm}
-                  className="rounded border px-4 py-2 text-sm hover:bg-gray-50"
-                >
-                  Cancel
-                </button>
-              )}
-            </div>
-          </form>
-        </section>
-      )}
-
-      {/* Search, Filter & Sort Toolbar */}
-      <section className="mt-6 rounded border bg-gray-50 p-4">
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
-          <input
-            type="text"
-            placeholder="Search customer, address, #ID..."
-            value={searchQuery}
-            onChange={(e) => {
-              setSearchQuery(e.target.value);
-              setPage(1);
-            }}
-            className="rounded border bg-white px-3 py-1.5 text-sm"
-          />
-          <select
-            value={statusFilter}
-            onChange={(e) => {
-              setStatusFilter(e.target.value);
-              setPage(1);
-            }}
-            className="rounded border bg-white px-2 py-1.5 text-sm"
-          >
-            <option value="">All Statuses</option>
-            <option value="Unassigned">Unassigned</option>
-            <option value="Assigned">Assigned</option>
-            <option value="En Route">En Route</option>
-            <option value="On Site">On Site</option>
-            <option value="Completed">Completed</option>
-          </select>
-          <select
-            value={priorityFilter}
-            onChange={(e) => {
-              setPriorityFilter(e.target.value);
-              setPage(1);
-            }}
-            className="rounded border bg-white px-2 py-1.5 text-sm"
-          >
-            <option value="">All Priorities</option>
-            <option value="low">Low</option>
-            <option value="medium">Medium</option>
-            <option value="high">High</option>
-            <option value="urgent">Urgent</option>
-          </select>
-          <input
-            type="date"
-            value={dateFilter}
-            onChange={(e) => {
-              setDateFilter(e.target.value);
-              setPage(1);
-            }}
-            className="rounded border bg-white px-2 py-1.5 text-sm"
-          />
-        </div>
-
-        <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
-          {isDispatcher && (
-            <select
-              value={techFilter}
-              onChange={(e) => {
-                setTechFilter(e.target.value);
-                setPage(1);
-              }}
-              className="rounded border bg-white px-2 py-1"
-            >
-              <option value="">All Technicians</option>
-              {technicians.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name}
-                </option>
-              ))}
-            </select>
-          )}
-          <select
-            value={sortBy}
-            onChange={(e) => {
-              setSortBy(e.target.value);
-              setPage(1);
-            }}
-            className="rounded border bg-white px-2 py-1"
-          >
-            <option value="scheduled_time">Sort: Scheduled Time</option>
-            <option value="priority">Sort: Priority</option>
-            <option value="status">Sort: Status</option>
-            <option value="created_at">Sort: Created Date</option>
-          </select>
-          <select
-            value={sortDir}
-            onChange={(e) => {
-              setSortDir(e.target.value);
-              setPage(1);
-            }}
-            className="rounded border bg-white px-2 py-1"
-          >
-            <option value="asc">Ascending</option>
-            <option value="desc">Descending</option>
-          </select>
-          <label className="flex items-center gap-1">
-            <input
-              type="checkbox"
-              checked={lateOnly}
-              onChange={(e) => {
-                setLateOnly(e.target.checked);
-                setPage(1);
-              }}
-            />
-            Running late only
-          </label>
-          {isDispatcher && (
-            <label className="flex items-center gap-1">
-              <input
-                type="checkbox"
-                checked={includeArchived}
-                onChange={(e) => {
-                  setIncludeArchived(e.target.checked);
-                  setPage(1);
-                }}
-              />
-              Show archived
-            </label>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              setSearchQuery("");
-              setStatusFilter("");
-              setPriorityFilter("");
-              setTechFilter("");
-              setDateFilter("");
-              setLateOnly(false);
-              setIncludeArchived(false);
-              setSortBy("scheduled_time");
-              setSortDir("asc");
-              setPage(1);
-            }}
-            className="rounded border bg-white px-2.5 py-1 hover:bg-gray-100"
-          >
-            Reset Filters
-          </button>
-        </div>
-      </section>
-
-      {/* Bulk Assign Toolbar for Dispatchers */}
-      {isDispatcher && (
-        <section className="mt-4 rounded border p-3 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() =>
-                setSelectedJobIds(
-                  selectedJobIds.length === jobs.length ? [] : jobs.map((j) => j.id)
-                )
-              }
-              className="rounded border px-2.5 py-1 font-medium hover:bg-gray-50"
-            >
-              {selectedJobIds.length === jobs.length && jobs.length > 0
-                ? "Unselect All on Page"
-                : "Select All on Page"}
-            </button>
-            <span className="text-gray-600">{selectedJobIds.length} selected</span>
-            <select
-              value={bulkTechId}
-              onChange={(e) => setBulkTechId(Number(e.target.value))}
-              className="rounded border px-2 py-1"
-            >
-              {technicians.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={handleBulkAssign}
-              className="rounded bg-black px-3 py-1 font-medium text-white hover:bg-gray-800"
-            >
-              Bulk Assign Selected
-            </button>
-          </div>
-
-          {bulkResults.length > 0 && (
-            <ul className="mt-2 space-y-1 border-t pt-2">
-              {bulkResults.map((r) => (
-                <li
-                  key={r.job_id}
-                  className={r.status === "assigned" ? "text-green-700" : "text-red-700"}
-                >
-                  Job #{r.job_id}: [{r.status.toUpperCase()}] {r.detail}
+      <main className="mx-auto max-w-6xl space-y-4 p-4">
+        {alerts.length > 0 && (
+          <section className="rounded-2xl border border-red-300 bg-red-50 p-4">
+            <h2 className="font-bold text-red-900">{alerts.length} running late</h2>
+            <ul className="mt-2 max-h-48 space-y-2 overflow-auto">
+              {alerts.map((a) => (
+                <li key={a.job_id} className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 text-sm">
+                  <span><b>#{a.job_id} {a.customer_name}</b>: {a.minutes_overdue} min overdue ({a.status}, due {a.scheduled_end.replace("T", " ").slice(0, 16)})</span>
+                  {isDispatcher && <button className={ghost} onClick={() => dismiss(a.job_id)}>Dismiss</button>}
                 </li>
               ))}
             </ul>
-          )}
-        </section>
-      )}
+          </section>
+        )}
 
-      {/* Job List + Pagination */}
-      <section className="mt-6">
+        {isDispatcher && dashboard && (
+          <section className="space-y-3">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-6">
+              {[...STATUSES, "Running late"].map((s) => {
+                const late = s === "Running late";
+                return (
+                  <button key={s} onClick={() => update(late ? { late_only: true } : { status: s, scheduled_date: day })}
+                    className={`rounded-xl border p-3 text-left hover:border-sky-600 ${late ? "border-red-200 bg-red-50 text-red-800" : "border-slate-200 bg-white"}`}>
+                    <span className="block text-2xl font-extrabold tabular-nums">{late ? dashboard.running_late_count : dashboard.status_counts[s] ?? 0}</span>
+                    <span className="text-sm">{s}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="grid gap-3 md:grid-cols-2">
+              <div className={panel}>
+                <h2 className="font-bold">Technician workload, {dashboard.target_date}</h2>
+                <ul className="mt-2 space-y-1 text-sm">
+                  {dashboard.technician_workload.map((t) => (
+                    <li key={t.technician_id} className="flex justify-between border-b border-slate-100 py-1">
+                      <span>{t.technician_name}</span><span className="tabular-nums text-slate-500">{t.job_count} jobs, {t.total_minutes} min</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <div className={panel}>
+                <h2 className="font-bold">Completed in the last 14 days</h2>
+                <div className="mt-3 flex h-32 gap-1">
+                  {dashboard.completions_last_14_days.map((p) => (
+                    <div key={p.date} title={`${p.date}: ${p.completed_count}`} className="flex flex-1 flex-col items-center justify-end text-[10px] text-slate-500">
+                      {p.completed_count}
+                      <div className="w-full rounded-t bg-[#12263a]" style={{ height: `${Math.max(3, (p.completed_count / maxDone) * 75)}%` }} />
+                      {p.date.slice(8)}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
+        <section className={`${panel} grid gap-2 sm:grid-cols-4`}>
+          <input aria-label="Search" placeholder="Search customer, address or #ID" value={search} onChange={(e) => setSearch(e.target.value)} className={input} />
+          {select("status", "Status", [["", "All statuses"], ...STATUSES.map((s): [string, string] => [s, s])])}
+          {select("priority", "Priority", [["", "All priorities"], ...PRIORITIES.map((p): [string, string] => [p, `${p} priority`])])}
+          <input type="date" aria-label="Scheduled date" value={filters.scheduled_date} onChange={(e) => update({ scheduled_date: e.target.value })} className={input} />
+          {isDispatcher && select("technician_id", "Technician", [["", "All technicians"], ...techs.map((t): [string, string] => [String(t.id), t.name])])}
+          {select("sort_by", "Sort by", [["scheduled_time", "Sort by schedule"], ["priority", "Sort by priority"], ["status", "Sort by status"], ["created_at", "Sort by created date"]])}
+          {select("sort_dir", "Sort direction", [["asc", "Ascending"], ["desc", "Descending"]])}
+          <div className="flex flex-wrap items-center gap-3 text-sm">
+            <label><input type="checkbox" checked={filters.late_only} onChange={(e) => update({ late_only: e.target.checked })} /> Late only</label>
+            {isDispatcher && <label><input type="checkbox" checked={filters.include_archived} onChange={(e) => update({ include_archived: e.target.checked })} /> Archived</label>}
+            <button className="font-semibold text-sky-700 underline" onClick={() => { setSearch(""); update(NO_FILTERS); }}>Reset</button>
+          </div>
+        </section>
+
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-lg font-semibold">
-            {isDispatcher ? "Dispatch Queue" : "My Assigned Jobs"} ({totalJobs} total)
-          </h2>
-          <div className="flex items-center gap-2 text-xs">
-            <button
-              type="button"
-              disabled={page <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-              className="rounded border px-2.5 py-1 disabled:opacity-40"
-            >
-              Prev
-            </button>
-            <span>
-              Page {page} of {totalPages}
-            </span>
-            <button
-              type="button"
-              disabled={page >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              className="rounded border px-2.5 py-1 disabled:opacity-40"
-            >
-              Next
-            </button>
+          <h2 className="text-lg font-bold">{isDispatcher ? "Dispatch queue" : "My jobs"} ({list.total}) {loading && <span className="text-sm font-normal text-slate-500">Updating…</span>}</h2>
+          <div className="flex items-center gap-2 text-sm">
+            <button className={ghost} disabled={page <= 1} onClick={() => setPage(page - 1)}>Previous</button>
+            <span>Page {page} of {Math.max(1, list.total_pages)}</span>
+            <button className={ghost} disabled={page >= list.total_pages} onClick={() => setPage(page + 1)}>Next</button>
           </div>
         </div>
 
-        <div className="mt-3 space-y-3">
-          {jobs.map((job) => (
-            <div key={job.id} className="rounded border p-4">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="flex items-start gap-2.5">
-                  {isDispatcher && (
-                    <input
-                      type="checkbox"
-                      checked={selectedJobIds.includes(job.id)}
-                      onChange={() => toggleJobSelection(job.id)}
-                      className="mt-1"
-                    />
-                  )}
-                  <div>
-                    <span className="text-xs font-semibold uppercase text-gray-500">
-                      #{job.id} • {job.status} • {job.priority}
-                      {job.is_archived ? " • ARCHIVED" : ""}
-                      {job.is_running_late ? " • RUNNING LATE" : ""}
-                    </span>
-                    <h3 className="text-base font-semibold">{job.customer_name}</h3>
-                    <p className="text-sm text-gray-600">{job.site_address}</p>
-                  </div>
-                </div>
-                <div className="text-right text-xs text-gray-600">
-                  <div>
-                    {job.scheduled_date} at {job.start_time.slice(0, 5)}
-                  </div>
-                  <div>Est. {job.estimated_duration_minutes} mins</div>
-                </div>
-              </div>
+        {isDispatcher && (
+          <section className={`${panel} flex flex-wrap items-center gap-2 text-sm`}>
+            <button className={ghost} onClick={() => setSelected(selected.length === list.items.length ? [] : list.items.map((j) => j.id))}>
+              {list.items.length > 0 && selected.length === list.items.length ? "Unselect all" : "Select all"}
+            </button>
+            <span>{selected.length} selected</span>
+            <select aria-label="Technician for bulk assign" className={`${input} !w-auto`} value={bulkTech || techs[0]?.id || ""} onChange={(e) => setBulkTech(Number(e.target.value))}>
+              {techs.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+            </select>
+            <button className={primary} disabled={!selected.length || !techs.length || bulkBusy} onClick={bulkAssign}>{bulkBusy ? "Assigning…" : "Assign selected"}</button>
+            {bulkResults.length > 0 && (
+              <ul className="w-full">
+                {bulkResults.map((r) => <li key={r.job_id} className={r.status === "assigned" ? "text-green-700" : "text-red-700"}>Job #{r.job_id} {r.status}: {r.detail}</li>)}
+              </ul>
+            )}
+          </section>
+        )}
 
-              <p className="mt-2 text-sm text-gray-800">{job.description}</p>
-              <p className="mt-2 text-xs text-gray-600">
-                Assigned technicians:{" "}
-                {job.assigned_technicians.length > 0
-                  ? job.assigned_technicians.map((t) => t.name).join(", ")
-                  : "None"}
-              </p>
-
-              <div className="mt-2 text-xs text-gray-700">
-                <strong>Parts used:</strong>{" "}
-                {job.parts_used.length > 0
-                  ? job.parts_used
-                      .map((p) => `${p.quantity}x ${p.part_name} (${p.recorded_by_name})`)
-                      .join(", ")
-                  : "None recorded"}
-              </div>
-              {job.completion_note && (
-                <p className="mt-1 text-xs text-gray-700">
-                  <strong>Completion note:</strong> {job.completion_note}
-                </p>
-              )}
-
-              {job.status !== "Completed" && (
-                <div className="mt-3 flex flex-wrap items-center gap-2 border-t pt-3">
-                  <input
-                    type="text"
-                    placeholder="Part name"
-                    value={partNameByJob[job.id] || ""}
-                    onChange={(e) =>
-                      setPartNameByJob((prev) => ({ ...prev, [job.id]: e.target.value }))
-                    }
-                    className="rounded border px-2 py-1 text-xs"
-                  />
-                  <input
-                    type="number"
-                    min={1}
-                    value={partQtyByJob[job.id] || 1}
-                    onChange={(e) =>
-                      setPartQtyByJob((prev) => ({ ...prev, [job.id]: Number(e.target.value) }))
-                    }
-                    className="w-16 rounded border px-2 py-1 text-xs"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => handleAddPart(job.id)}
-                    className="rounded border px-2.5 py-1 text-xs font-medium hover:bg-gray-50"
-                  >
-                    + Add Part
-                  </button>
-
-                  {!isDispatcher && job.status === "Assigned" && (
-                    <button
-                      type="button"
-                      onClick={() => handleAdvanceStatus(job, "En Route")}
-                      className="rounded bg-blue-600 px-2.5 py-1 text-xs font-medium text-white"
-                    >
-                      Mark En Route
-                    </button>
-                  )}
-                  {!isDispatcher && job.status === "En Route" && (
-                    <button
-                      type="button"
-                      onClick={() => handleAdvanceStatus(job, "On Site")}
-                      className="rounded bg-amber-600 px-2.5 py-1 text-xs font-medium text-white"
-                    >
-                      Mark On Site
-                    </button>
-                  )}
-                  {!isDispatcher && job.status === "On Site" && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input
-                        type="text"
-                        placeholder="Completion note (required)"
-                        value={completionNoteByJob[job.id] || ""}
-                        onChange={(e) =>
-                          setCompletionNoteByJob((prev) => ({
-                            ...prev,
-                            [job.id]: e.target.value,
-                          }))
-                        }
-                        className="rounded border px-2 py-1 text-xs"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => handleAdvanceStatus(job, "Completed")}
-                        className="rounded bg-green-700 px-2.5 py-1 text-xs font-medium text-white"
-                      >
-                        Complete Job
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {isDispatcher && job.status !== "Completed" && (
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <select
-                    value={selectedTechByJob[job.id] || technicians[0]?.id || ""}
-                    onChange={(e) =>
-                      setSelectedTechByJob((prev) => ({
-                        ...prev,
-                        [job.id]: Number(e.target.value),
-                      }))
-                    }
-                    className="rounded border px-2 py-1 text-xs"
-                  >
-                    {technicians.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => handleAssign(job.id)}
-                    className="rounded border px-2.5 py-1 text-xs font-medium hover:bg-gray-50"
-                  >
-                    Assign Tech
-                  </button>
-                  {job.assigned_technicians.map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => handleUnassign(job.id, t.id)}
-                      className="rounded border border-red-200 px-2 py-1 text-xs text-red-700 hover:bg-red-50"
-                    >
-                      Unassign {t.name.split(" ")[0]}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              <div className="mt-3 flex flex-wrap gap-2">
-                {isDispatcher && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => startEdit(job)}
-                      className="rounded border px-3 py-1 text-xs font-medium hover:bg-gray-50"
-                    >
-                      Edit Details
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleArchiveToggle(job)}
-                      className="rounded border px-3 py-1 text-xs font-medium hover:bg-gray-50"
-                    >
-                      {job.is_archived ? "Restore Job" : "Archive Job"}
-                    </button>
-                  </>
-                )}
-                <button
-                  type="button"
-                  onClick={() => handleToggleHistory(job.id)}
-                  className="rounded border px-3 py-1 text-xs font-medium hover:bg-gray-50"
-                >
-                  {openHistoryJobId === job.id ? "Hide History" : "View History"}
-                </button>
-              </div>
-
-              {openHistoryJobId === job.id && (
-                <div className="mt-3 rounded border bg-gray-50 p-3 text-xs">
-                  <div className="font-semibold text-gray-700">
-                    Audit Timeline (Append-Only • Cannot Be Edited or Deleted)
-                  </div>
-                  <ul className="mt-2 space-y-1.5">
-                    {(eventsByJob[job.id] || []).map((ev) => (
-                      <li key={ev.id} className="border-l-2 border-gray-400 pl-2">
-                        <div className="font-medium text-gray-800">
-                          [{new Date(ev.created_at).toLocaleString()}] {ev.event_type} — by{" "}
-                          {ev.actor_name}
-                        </div>
-                        {(ev.old_value || ev.new_value) && (
-                          <div className="text-gray-600">
-                            {ev.old_value ? `${ev.old_value} -> ` : ""}
-                            {ev.new_value || ""}
-                          </div>
-                        )}
-                        {ev.note && <div className="text-gray-500">{ev.note}</div>}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
+        <div className="grid items-start gap-3 lg:grid-cols-2">
+          {list.items.map((job) => (
+            <JobCard key={job.id} job={job} techs={techs} isDispatcher={isDispatcher} busy={pending.includes(job.id)}
+              selected={selected.includes(job.id)} history={history?.id === job.id ? history : null}
+              api={api} mutate={mutate} onSelect={toggleSelect} onHistory={toggleHistory} onEdit={setEditing} refresh={refresh} fail={fail} />
           ))}
-          {jobs.length === 0 && (
-            <p className="rounded border p-4 text-sm text-gray-500">No jobs found.</p>
-          )}
         </div>
-      </section>
-    </main>
+        {!loading && !list.items.length && <p className={`${panel} text-center text-slate-500`}>No jobs match. Reset the filters to see more.</p>}
+      </main>
+
+      {editing && (
+        <JobForm job={editing === "new" ? null : editing} api={api} onClose={() => setEditing(null)}
+          onSaved={(text) => { setEditing(null); setToast({ text }); refresh(); }} />
+      )}
+      {toast && (
+        <div role="status" className={`fixed bottom-4 left-4 right-4 z-30 mx-auto max-w-md rounded-xl p-3 text-sm font-medium text-white shadow-lg ${toast.bad ? "bg-red-700" : "bg-green-800"}`}>{toast.text}</div>
+      )}
+    </div>
+  );
+}
+
+interface CardProps {
+  job: Job; techs: Tech[]; isDispatcher: boolean; busy: boolean; selected: boolean;
+  history: { events: JobEvent[] | null } | null; api: Api; mutate: Mutate;
+  onSelect: (id: number) => void; onHistory: (id: number) => void; onEdit: (job: Job) => void;
+  refresh: () => void; fail: (e: unknown) => void;
+}
+
+// Memoized, with its own input state, so typing in one card doesn't re-render the others
+const JobCard = memo(function JobCard({ job, techs, isDispatcher, busy, selected, history, api, mutate, onSelect, onHistory, onEdit, refresh, fail }: CardProps) {
+  const [techId, setTechId] = useState(0);
+  const [part, setPart] = useState("");
+  const [qty, setQty] = useState(1);
+  const [note, setNote] = useState("");
+  const [adding, setAdding] = useState(false);
+  const step = STATUSES.indexOf(job.status);
+  const next = NEXT[job.status];
+  const open = job.status !== "Completed";
+
+  async function addPart(e: React.FormEvent) {
+    e.preventDefault();
+    if (!part.trim()) return;
+    setAdding(true);
+    try {
+      await api(`/jobs/${job.id}/parts`, "POST", { part_name: part.trim(), quantity: qty });
+      setPart("");
+      setQty(1);
+      refresh();
+    } catch (err) { fail(err); }
+    setAdding(false);
+  }
+
+  function assign() {
+    const tech = techs.find((t) => t.id === (techId || techs[0]?.id));
+    if (!tech) return;
+    const others = job.assigned_technicians.filter((t) => t.id !== tech.id);
+    mutate(job, "/assignments", "POST", { technician_id: tech.id }, { assigned_technicians: [...others, tech] }, `Assigned ${tech.name} to #${job.id}`);
+  }
+
+  return (
+    <article className={`${panel} space-y-3 border-l-8 ${RAIL[job.priority]} ${job.is_archived ? "opacity-60" : ""}`}>
+      <div className="flex items-start gap-3">
+        {isDispatcher && <input type="checkbox" aria-label={`Select job ${job.id}`} checked={selected} onChange={() => onSelect(job.id)} className="mt-1.5 h-4 w-4" />}
+        <div className="min-w-0 flex-1">
+          <h3 className="font-bold">{job.customer_name} <span className="font-normal text-slate-400">#{job.id}</span></h3>
+          <p className="text-sm text-slate-500">{job.site_address}</p>
+          <p className="text-sm font-medium">{job.scheduled_date}, {job.start_time.slice(0, 5)} ({job.estimated_duration_minutes} min), {job.priority} priority</p>
+        </div>
+        {job.is_running_late && <span className="rounded-full bg-red-100 px-2 py-1 text-xs font-bold text-red-700">Late</span>}
+        {job.is_archived && <span className="rounded-full bg-slate-200 px-2 py-1 text-xs font-bold">Archived</span>}
+      </div>
+
+      <div>
+        <div className="flex gap-1">
+          {STATUSES.slice(1).map((s, i) => <div key={s} className={`h-1.5 flex-1 rounded-full ${i < step ? (open ? "bg-[#ffc933]" : "bg-green-600") : "bg-slate-200"}`} />)}
+        </div>
+        <p className="mt-1 text-xs font-semibold">{job.status}{busy && ", saving…"}</p>
+      </div>
+
+      <p className="text-sm">{job.description}</p>
+      <p className="text-sm text-slate-600"><b>Parts:</b> {job.parts_used.map((p) => `${p.quantity}× ${p.part_name} (${p.recorded_by_name})`).join(", ") || "None recorded"}</p>
+      {job.completion_note && <p className="rounded-lg bg-green-50 p-2 text-sm"><b>Completion note:</b> {job.completion_note}</p>}
+
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        <b>Technicians:</b>
+        {!job.assigned_technicians.length && <span className="text-slate-500">None</span>}
+        {job.assigned_technicians.map((t) => (
+          <span key={t.id} className="rounded-full bg-slate-100 px-3 py-1">
+            {t.name}
+            {isDispatcher && open && (
+              <button disabled={busy} aria-label={`Unassign ${t.name}`} className="ml-2 font-bold text-red-600"
+                onClick={() => mutate(job, `/assignments/${t.id}`, "DELETE", undefined, { assigned_technicians: job.assigned_technicians.filter((x) => x.id !== t.id) }, `Removed ${t.name} from #${job.id}`)}>×</button>
+            )}
+          </span>
+        ))}
+      </div>
+
+      {isDispatcher && open && (
+        <div className="flex gap-2">
+          <select aria-label="Technician" className={input} value={techId || techs[0]?.id || ""} onChange={(e) => setTechId(Number(e.target.value))}>
+            {techs.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+          </select>
+          <button className={`${primary} shrink-0`} disabled={busy || !techs.length} onClick={assign}>Assign</button>
+        </div>
+      )}
+
+      {open && (
+        <form onSubmit={addPart} className="flex gap-2">
+          <input aria-label="Part name" placeholder="Part name" value={part} onChange={(e) => setPart(e.target.value)} className={input} />
+          <input aria-label="Quantity" type="number" min={1} value={qty} onChange={(e) => setQty(Number(e.target.value))} className={`${input} !w-20`} />
+          <button className={`${ghost} shrink-0`} disabled={adding || !part.trim()}>{adding ? "Adding…" : "Add part"}</button>
+        </form>
+      )}
+
+      {!isDispatcher && next && (
+        <div className="space-y-2">
+          {next[0] === "Completed" && <input aria-label="Completion note" placeholder="Completion note (required)" value={note} onChange={(e) => setNote(e.target.value)} className={input} />}
+          <button className={`${primary} w-full`} disabled={busy || (next[0] === "Completed" && !note.trim())}
+            onClick={() => {
+              const extra = next[0] === "Completed" ? { completion_note: note.trim() } : {};
+              mutate(job, "/status", "POST", { status: next[0], ...extra }, { status: next[0], ...extra }, `#${job.id} is now ${next[0]}`);
+            }}>{next[1]}</button>
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-2 border-t border-slate-100 pt-3">
+        {isDispatcher && (
+          <>
+            <button className={ghost} onClick={() => onEdit(job)}>Edit</button>
+            <button className={ghost} disabled={busy}
+              onClick={() => mutate(job, job.is_archived ? "/restore" : "/archive", "POST", undefined, { is_archived: !job.is_archived }, `#${job.id} ${job.is_archived ? "restored" : "archived"}`)}>
+              {job.is_archived ? "Restore" : "Archive"}
+            </button>
+          </>
+        )}
+        <button className={ghost} onClick={() => onHistory(job.id)}>{history ? "Hide history" : "View history"}</button>
+      </div>
+
+      {history && (
+        <div className="rounded-lg bg-slate-50 p-3 text-xs">
+          <p className="font-semibold">Audit timeline (cannot be edited or deleted)</p>
+          {!history.events && <p className="mt-2">Loading…</p>}
+          <ul className="mt-2 space-y-2">
+            {history.events?.map((ev) => (
+              <li key={ev.id} className="border-l-2 border-slate-300 pl-2">
+                <p className="font-medium">{ev.event_type} by {ev.actor_name}, {new Date(ev.created_at).toLocaleString()}</p>
+                {(ev.old_value || ev.new_value) && <p>{ev.old_value ? `${ev.old_value} → ` : ""}{ev.new_value}</p>}
+                {ev.note && <p className="text-slate-500">{ev.note}</p>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </article>
+  );
+});
+
+function JobForm({ job, api, onClose, onSaved }: { job: Job | null; api: Api; onClose: () => void; onSaved: (text: string) => void }) {
+  const [form, setForm] = useState(() => ({
+    customer_name: job?.customer_name ?? "",
+    site_address: job?.site_address ?? "",
+    description: job?.description ?? "",
+    priority: job?.priority ?? "medium",
+    scheduled_date: job?.scheduled_date ?? today(),
+    start_time: job?.start_time.slice(0, 5) ?? "10:00",
+    estimated_duration_minutes: job?.estimated_duration_minutes ?? 60,
+  }));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await api(job ? `/jobs/${job.id}` : "/jobs", job ? "PATCH" : "POST", { ...form, start_time: `${form.start_time.slice(0, 5)}:00` });
+      onSaved(job ? `Saved job #${job.id}` : "Created job");
+    } catch (err) {
+      setError(errorText(err));
+      setBusy(false);
+    }
+  }
+
+  const field = (key: keyof typeof form, label: string, type = "text", extra: React.InputHTMLAttributes<HTMLInputElement> = {}) => (
+    <label className="block text-sm font-medium">{label}
+      <input required type={type} value={form[key]} className={input} {...extra}
+        onChange={(e) => setForm((f) => ({ ...f, [key]: type === "number" ? Number(e.target.value) : e.target.value }))} />
+    </label>
+  );
+
+  return (
+    <div className="fixed inset-0 z-20 flex justify-end bg-slate-900/50" onKeyDown={(e) => e.key === "Escape" && onClose()}>
+      <form onSubmit={save} role="dialog" aria-modal="true" className="h-full w-full max-w-md space-y-3 overflow-auto bg-white p-5">
+        <h2 className="text-xl font-bold">{job ? `Edit job #${job.id}` : "New job"}</h2>
+        {field("customer_name", "Customer name", "text", { autoFocus: true })}
+        {field("site_address", "Site address")}
+        <label className="block text-sm font-medium">Priority
+          <select className={input} value={form.priority} onChange={(e) => setForm((f) => ({ ...f, priority: e.target.value as Priority }))}>
+            {PRIORITIES.map((p) => <option key={p} value={p}>{p}</option>)}
+          </select>
+        </label>
+        {field("scheduled_date", "Date", "date")}
+        {field("start_time", "Start time", "time")}
+        {field("estimated_duration_minutes", "Duration (minutes)", "number", { min: 15, step: 15 })}
+        <label className="block text-sm font-medium">Work description
+          <textarea required rows={4} className={input} value={form.description} onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))} />
+        </label>
+        {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+        <div className="flex gap-2">
+          <button className={primary} disabled={busy}>{busy ? "Saving…" : job ? "Save changes" : "Create job"}</button>
+          <button type="button" className={ghost} onClick={onClose}>Cancel</button>
+        </div>
+      </form>
+    </div>
   );
 }
